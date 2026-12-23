@@ -42,6 +42,7 @@ ALLOWED_HOSTS = [
 # Application definition
 
 INSTALLED_APPS = [
+    'unfold',
     'django.contrib.admin',
     'django.contrib.auth',
     'django.contrib.contenttypes',
@@ -174,4 +175,30 @@ MAILERS = {
     'default': {
         'BACKEND': 'django.core.mail.backends.console.EmailBackend',
     },
+}
+
+UNFOLD = {
+    "SITE_TITLE": "Du' Sono — Administração",
+    "SITE_HEADER": "Du' Sono",
+    "SITE_SUBHEADER": "Gestão de Pedidos, Parceiros e Estoque",
+    "SHOW_HISTORY": True,
+    "SHOW_VIEW_ON_SITE": False,
+    "COLORS": {
+        "primary": {
+            "50": "238 240 252",
+            "100": "224 228 248",
+            "200": "199 206 242",
+            "300": "163 174 232",
+            "400": "118 132 216",
+            "500": "66 80 184",
+            "600": "27 35 128",
+            "700": "23 30 112",
+            "800": "20 26 99",
+            "900": "17 22 82",
+            "950": "11 14 56",
+        },
+    },
+    "STYLES": [
+        # Mantém o fundo claro e bordas discretas do painel desktop
+    ],
 }

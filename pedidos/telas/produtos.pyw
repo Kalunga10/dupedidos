@@ -1,0 +1,731 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from pathlib import Path
+from urllib.parse import quote, urljoin
+from urllib.request import Request, urlopen
+
+from PySide6.QtCore import Qt, Signal, QStringListModel
+from PySide6.QtGui import QCursor, QPixmap
+from PySide6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QComboBox,
+    QPushButton, QFrame, QScrollArea, QCompleter, QGridLayout, QDialog,
+    QDialogButtonBox, QSizePolicy, QMessageBox
+)
+
+# --- PALETA ALINHADA AO principal.pyw / novo_pedido.pyw ---
+COLOR_PRIMARY = "#1B2380"
+COLOR_PRIMARY_HOVER = "#141A63"
+COLOR_PRIMARY_LIGHT = "#E8EAF6"
+COLOR_TEXT = "#1E293B"
+COLOR_TEXT_MUTED = "#64748B"
+COLOR_BG = "#F4F6FA"
+COLOR_WHITE = "#FFFFFF"
+COLOR_BORDER = "#CBD5E1"
+COLOR_SUCCESS_BG = "#DCFCE7"
+COLOR_SUCCESS_FG = "#166534"
+
+API_BASE_URL_PADRAO = "http://127.0.0.1:8000"
+CACHE_IMAGENS_DIR = Path(__file__).resolve().parent / ".cache_imagens_produtos"
+
+COLUNAS_GRADE = 4
+LINHAS_POR_PAGINA = 5
+ITENS_POR_PAGINA = COLUNAS_GRADE * LINHAS_POR_PAGINA  # 20 produtos por página
+
+
+def _parse_preco(item: dict) -> float:
+    bruto = item.get("preco") if item.get("preco") is not None else item.get("preco_unitario", 0.0)
+    if isinstance(bruto, (int, float)):
+        return float(bruto)
+    texto = str(bruto).strip().replace("R$", "").replace(" ", "")
+    if "," in texto and "." in texto:
+        texto = texto.replace(".", "").replace(",", ".")
+    elif "," in texto:
+        texto = texto.replace(",", ".")
+    try:
+        return float(texto)
+    except ValueError:
+        return 0.0
+
+
+def _normalizar_termo_busca_api(termo: str) -> str:
+    texto = (termo or "").strip()
+    if " - " in texto:
+        codigo, nome = texto.split(" - ", 1)
+        codigo = codigo.strip()
+        if codigo:
+            return codigo
+        return nome.strip()
+    return texto
+
+
+class ApiProdutosClient:
+    """Cliente HTTP para /api/v1/produtos do backend Django."""
+
+    def __init__(self, base_url: str = API_BASE_URL_PADRAO, api_key: str = "", timeout: int = 10):
+        self.base_url = (base_url or API_BASE_URL_PADRAO).rstrip("/")
+        self.api_key = (api_key or "").strip()
+        self.timeout = timeout
+
+    def listar_produtos(
+        self,
+        q: str = "",
+        categoria: str = "",
+        ordem: str = "",
+        incluir_inativos: bool = False,
+    ) -> list[dict]:
+        params = []
+        termo_api = _normalizar_termo_busca_api(q)
+        if termo_api:
+            params.append(f"q={quote(termo_api)}")
+        if incluir_inativos:
+            params.append("todos=1")
+
+        url = f"{self.base_url}/api/v1/produtos"
+        if params:
+            url = f"{url}?{'&'.join(params)}"
+
+        headers = {"Accept": "application/json"}
+        if self.api_key:
+            headers["X-API-KEY"] = self.api_key
+
+        req = Request(url, headers=headers, method="GET")
+        with urlopen(req, timeout=self.timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+
+        itens = payload.get("produtos", payload if isinstance(payload, list) else [])
+        resultado = [self._anexar_url_absoluta(item) for item in itens]
+
+        if categoria:
+            cat_lower = categoria.strip().lower()
+            resultado = [
+                p for p in resultado
+                if str(p.get("categoria") or "").strip().lower() == cat_lower
+            ]
+
+        if ordem == "Menor preço":
+            resultado.sort(key=lambda x: _parse_preco(x))
+        elif ordem == "Maior preço":
+            resultado.sort(key=lambda x: _parse_preco(x), reverse=True)
+        elif ordem == "Nome (A–Z)":
+            resultado.sort(key=lambda x: str(x.get("nome") or x.get("descricao") or "").lower())
+
+        return resultado
+
+    def _anexar_url_absoluta(self, item: dict) -> dict:
+        copia = dict(item)
+        img_ref = str(copia.get("imagem_url") or copia.get("imagem") or "").strip()
+        if img_ref and not img_ref.startswith(("http://", "https://")):
+            copia["imagem_url"] = urljoin(f"{self.base_url}/", img_ref.lstrip("/"))
+        return copia
+
+
+def formatar_moeda_brl(valor: float) -> str:
+    return f"R$ {valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def resolver_imagem_produto(origem: str) -> Path | None:
+    """Resolve imagem local ou baixa/cacheia URL de mídia vinda do Django."""
+    if not origem:
+        return None
+
+    texto = origem.strip()
+    if texto.startswith(("http://", "https://")):
+        CACHE_IMAGENS_DIR.mkdir(parents=True, exist_ok=True)
+        ext = Path(texto.split("?", 1)[0]).suffix.lower()
+        if ext not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+            ext = ".img"
+        nome_cache = hashlib.sha256(texto.encode("utf-8")).hexdigest()[:24] + ext
+        destino = CACHE_IMAGENS_DIR / nome_cache
+        if destino.exists() and destino.stat().st_size > 0:
+            return destino
+        try:
+            req = Request(texto, headers={"User-Agent": "DuSonoDesktop/1.0"})
+            with urlopen(req, timeout=8) as resp:
+                dados = resp.read()
+            if dados:
+                destino.write_bytes(dados)
+                return destino
+        except Exception:
+            return None
+        return None
+
+    caminho_direto = Path(texto)
+    if caminho_direto.is_absolute() and caminho_direto.exists():
+        return caminho_direto
+
+    base_dir = Path(__file__).resolve().parent
+    candidatos = [
+        base_dir.parent / "img" / "produtos" / texto,
+        base_dir.parent / "img" / texto,
+        Path.cwd() / "img" / "produtos" / texto,
+    ]
+    for p in candidatos:
+        if p.exists():
+            return p
+    return None
+
+
+class DetalheProdutoDialog(QDialog):
+    """Modal rápido estilo ficha técnica do Mercado Livre."""
+
+    def __init__(self, produto: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"{produto['codigo']} — {produto['descricao']}")
+        self.resize(540, 420)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(12)
+
+        lbl_img = QLabel()
+        lbl_img.setAlignment(Qt.AlignCenter)
+        lbl_img.setFixedHeight(150)
+        img_path = resolver_imagem_produto(produto.get("imagem_url") or produto.get("imagem", ""))
+        pix = QPixmap(str(img_path)) if img_path else QPixmap()
+        if not pix.isNull():
+            lbl_img.setPixmap(pix.scaled(280, 145, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            lbl_img.setText(produto["codigo"])
+            lbl_img.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 15px; font-weight: 800;")
+        layout.addWidget(lbl_img)
+
+        lbl_cat = QLabel(f"{produto.get('categoria', 'Geral').upper()}  •  {produto.get('estoque_texto', 'Sob consulta')}")
+        lbl_cat.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 11px; font-weight: 700;")
+
+        lbl_titulo = QLabel(produto["descricao"])
+        lbl_titulo.setWordWrap(True)
+        lbl_titulo.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 18px; font-weight: 800;")
+
+        lbl_preco = QLabel(formatar_moeda_brl(float(produto.get("preco", 0.0))))
+        lbl_preco.setStyleSheet(
+            f"background-color: {COLOR_PRIMARY_LIGHT}; color: {COLOR_PRIMARY}; "
+            f"padding: 10px 14px; border-radius: 8px; font-size: 20px; font-weight: 800;"
+        )
+
+        lbl_det = QLabel(produto.get("detalhes", "Sem detalhes adicionais."))
+        lbl_det.setWordWrap(True)
+        lbl_det.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 13px;")
+
+        autor = (produto.get("atualizado_por") or "").strip()
+        lbl_autor = QLabel(f"Última alteração: {autor}" if autor else "Última alteração: não informada")
+        lbl_autor.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 11px;")
+
+        layout.addWidget(lbl_cat)
+        layout.addWidget(lbl_titulo)
+        layout.addWidget(lbl_preco)
+        layout.addWidget(lbl_det)
+        layout.addWidget(lbl_autor)
+        layout.addStretch()
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.button(QDialogButtonBox.Close).setText("Fechar")
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
+class ProdutoCard(QFrame):
+    """Card de produto em grade estilo vitrine Mercado Livre."""
+
+    detalhes_clicked = Signal(dict)
+
+    def __init__(self, produto: dict, parent=None):
+        super().__init__(parent)
+        self.produto = produto
+        self.setObjectName("produtoCard")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._build_ui()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(8)
+
+        img_box = QFrame()
+        img_box.setObjectName("imgBox")
+        img_box.setFixedHeight(130)
+        img_layout = QVBoxLayout(img_box)
+        img_layout.setContentsMargins(8, 8, 8, 8)
+
+        lbl_img = QLabel()
+        lbl_img.setAlignment(Qt.AlignCenter)
+        img_path = resolver_imagem_produto(self.produto.get("imagem_url") or self.produto.get("imagem", ""))
+        pix = QPixmap(str(img_path)) if img_path else QPixmap()
+        if not pix.isNull():
+            lbl_img.setPixmap(pix.scaled(190, 110, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            lbl_img.setText(self.produto["codigo"])
+            lbl_img.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 13px; font-weight: 800;")
+        img_layout.addWidget(lbl_img)
+        layout.addWidget(img_box)
+
+        estoque_qtd = int(self.produto.get("estoque_qtd", 0))
+        estoque_texto = self.produto.get("estoque_texto") or (
+            f"Estoque: {estoque_qtd} un." if estoque_qtd > 0 else "Sem estoque"
+        )
+        pronta = estoque_qtd > 0
+        lbl_badge = QLabel(estoque_texto)
+        lbl_badge.setFixedHeight(22)
+        lbl_badge.setStyleSheet(
+            f"background-color: {COLOR_SUCCESS_BG if pronta else COLOR_PRIMARY_LIGHT}; "
+            f"color: {COLOR_SUCCESS_FG if pronta else COLOR_PRIMARY}; "
+            f"border-radius: 6px; padding: 2px 8px; font-size: 10px; font-weight: 700;"
+        )
+        layout.addWidget(lbl_badge, 0, Qt.AlignLeft)
+
+        lbl_preco = QLabel(formatar_moeda_brl(float(self.produto.get("preco", 0.0))))
+        lbl_preco.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 19px; font-weight: 800;")
+        layout.addWidget(lbl_preco)
+
+        lbl_cod = QLabel(self.produto["codigo"])
+        lbl_cod.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 11px; font-weight: 700;")
+        layout.addWidget(lbl_cod)
+
+        lbl_desc = QLabel(self.produto["descricao"])
+        lbl_desc.setWordWrap(True)
+        lbl_desc.setMinimumHeight(38)
+        lbl_desc.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 12px; font-weight: 600;")
+        layout.addWidget(lbl_desc)
+
+        acoes = QHBoxLayout()
+        acoes.setSpacing(8)
+
+        btn_det = QPushButton("Detalhes")
+        btn_det.setObjectName("btnSecondary")
+        btn_det.setCursor(QCursor(Qt.PointingHandCursor))
+        btn_det.clicked.connect(lambda: self.detalhes_clicked.emit(self.produto))
+
+        acoes.addWidget(btn_det, 1)
+        layout.addLayout(acoes)
+
+
+class ProdutosPage(QFrame):
+    """Vitrine de produtos conectada ao banco via API Django com paginação 4x5 (20/página)."""
+
+    catalogo_atualizado = Signal(list)
+
+    def __init__(
+        self,
+        catalogo: list[dict] | None = None,
+        api_client=None,
+        api_base_url: str = API_BASE_URL_PADRAO,
+        api_key: str = "",
+        auto_carregar: bool = True,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setObjectName("card")
+        self.api_client = api_client or ApiProdutosClient(base_url=api_base_url, api_key=api_key)
+        self._usando_fallback_api = False
+        self._catalogo: list[dict] = [self._normalizar_produto(p) for p in (catalogo or [])]
+        self._filtrados: list[dict] = list(self._catalogo)
+        self._cards: list[ProdutoCard] = []
+        self._pagina_atual: int = 1
+
+        self._apply_styles()
+        self._build_ui()
+        self._atualizar_completer()
+        self._aplicar_filtros()
+
+        if self.api_client is not None and auto_carregar:
+            self.carregar_da_api(silencioso=True)
+
+    def configurar_api(self, base_url: str, api_key: str, auto_carregar: bool = True):
+        self.api_client = ApiProdutosClient(base_url=base_url, api_key=api_key)
+        if auto_carregar:
+            self.carregar_da_api(silencioso=True)
+
+    def set_api_client(self, api_client, auto_carregar: bool = True):
+        self.api_client = api_client
+        if self.api_client is not None and auto_carregar:
+            self.carregar_da_api(silencioso=True)
+
+    def carregar_da_api(self, api_client=None, silencioso: bool = False) -> bool:
+        cliente = api_client or self.api_client
+        if cliente is None:
+            return False
+
+        termo = self.txt_busca.text().strip() if hasattr(self, "txt_busca") else ""
+        termo_api = _normalizar_termo_busca_api(termo)
+        cat = self.cmb_categoria.currentText() if hasattr(self, "cmb_categoria") else "Todas"
+        ordem = self.cmb_ordem.currentText() if hasattr(self, "cmb_ordem") else "Relevância"
+        cat_filtro = "" if cat == "Todas" else cat
+        ordem_filtro = "" if ordem == "Relevância" else ordem
+
+        try:
+            if hasattr(cliente, "listar_produtos"):
+                itens = cliente.listar_produtos(
+                    q=termo_api,
+                    categoria=cat_filtro,
+                    ordem=ordem_filtro,
+                )
+            else:
+                base_url = getattr(cliente, "base_url", API_BASE_URL_PADRAO)
+                api_key = (
+                    getattr(cliente, "api_key", "")
+                    or getattr(cliente, "x_api_key", "")
+                    or ""
+                )
+                http_client = ApiProdutosClient(base_url=base_url, api_key=api_key)
+                itens = http_client.listar_produtos(
+                    q=termo_api,
+                    categoria=cat_filtro,
+                    ordem=ordem_filtro,
+                )
+        except Exception as exc:
+            self._usando_fallback_api = True
+            self._atualizar_rotulo_resultados()
+            if not silencioso:
+                QMessageBox.warning(
+                    self,
+                    "API de Produtos",
+                    f"Não foi possível carregar os produtos do banco via API.\n\nDetalhe: {exc}",
+                )
+            return False
+
+        normalizados = [self._normalizar_produto(item) for item in (itens or [])]
+        self._usando_fallback_api = False
+        self.set_catalogo(normalizados)
+        self.catalogo_atualizado.emit(list(self._catalogo))
+        return True
+
+    @staticmethod
+    def _normalizar_produto(item: dict) -> dict:
+        estoque_raw = None
+        for chave in ("estoque", "estoque_qtd", "quantidade", "qtd", "saldo", "estoque_atual", "disponivel"):
+            if chave in item and item.get(chave) is not None:
+                estoque_raw = item.get(chave)
+                break
+
+        try:
+            estoque_qtd = max(0, int(float(estoque_raw))) if estoque_raw is not None else 0
+            estoque_texto = f"Estoque: {estoque_qtd} un." if estoque_qtd > 0 else "Sem estoque"
+        except (TypeError, ValueError):
+            texto_est = str(estoque_raw or "").strip()
+            estoque_qtd = 1 if texto_est.lower() == "pronta entrega" else 0
+            estoque_texto = texto_est or "Sob consulta"
+
+        imagem_url = str(item.get("imagem_url") or "").strip()
+        imagem_local = str(item.get("imagem") or "").strip()
+        if not imagem_url and imagem_local.startswith(("http://", "https://")):
+            imagem_url = imagem_local
+
+        return {
+            "id": item.get("id"),
+            "codigo": str(item.get("codigo") or item.get("sku") or "").strip().upper(),
+            "descricao": str(item.get("nome") or item.get("descricao") or "Produto sem descrição").strip(),
+            "categoria": str(item.get("categoria") or "Geral").strip(),
+            "preco": _parse_preco(item),
+            "estoque_qtd": estoque_qtd,
+            "estoque_texto": estoque_texto,
+            "imagem": imagem_local,
+            "imagem_url": imagem_url,
+            "detalhes": str(item.get("descricao") if item.get("nome") else item.get("detalhes") or item.get("observacoes") or "").strip(),
+            "atualizado_por": str(item.get("atualizado_por") or "").strip(),
+        }
+
+    def set_catalogo(self, catalogo: list[dict]):
+        self._catalogo = [self._normalizar_produto(p) for p in catalogo]
+        self._pagina_atual = 1
+        self._repopular_categorias()
+        self._atualizar_completer()
+        self._aplicar_filtros()
+
+    def _apply_styles(self):
+        self.setStyleSheet(f"""
+            QFrame#card {{
+                background-color: {COLOR_WHITE};
+                border-radius: 14px;
+                border: 1px solid #E2E8F0;
+            }}
+            QFrame#searchBarCard {{
+                background-color: #F8FAFC;
+                border: 1px solid #E2E8F0;
+                border-radius: 12px;
+            }}
+            QFrame#produtoCard {{
+                background-color: {COLOR_WHITE};
+                border: 1px solid #E2E8F0;
+                border-radius: 12px;
+            }}
+            QFrame#produtoCard:hover {{
+                border-color: {COLOR_PRIMARY};
+            }}
+            QFrame#imgBox {{
+                background-color: {COLOR_BG};
+                border-radius: 8px;
+            }}
+            QLineEdit#googleSearch {{
+                background-color: {COLOR_WHITE};
+                border: 1.5px solid {COLOR_BORDER};
+                border-radius: 20px;
+                padding: 8px 16px;
+                font-size: 13px;
+                color: {COLOR_TEXT};
+            }}
+            QLineEdit#googleSearch:focus {{
+                border-color: {COLOR_PRIMARY};
+            }}
+            QComboBox {{
+                background-color: {COLOR_WHITE};
+                border: 1.5px solid {COLOR_BORDER};
+                border-radius: 8px;
+                padding: 7px 12px;
+                font-size: 12px;
+                color: {COLOR_TEXT};
+            }}
+            QPushButton#btnSecondary {{
+                background-color: {COLOR_PRIMARY_LIGHT};
+                color: {COLOR_PRIMARY};
+                border: 1px solid #A5B4FC;
+                border-radius: 8px;
+                padding: 7px 10px;
+                font-size: 12px;
+                font-weight: 700;
+            }}
+            QPushButton#btnSecondary:hover {{
+                background-color: #C7D2FE;
+            }}
+            QPushButton#btnSecondary:disabled {{
+                background-color: #F1F5F9;
+                color: #94A3B8;
+                border-color: #E2E8F0;
+            }}
+        """)
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 18)
+        root.setSpacing(14)
+
+        search_card = QFrame()
+        search_card.setObjectName("searchBarCard")
+        bar_layout = QHBoxLayout(search_card)
+        bar_layout.setContentsMargins(14, 10, 14, 10)
+        bar_layout.setSpacing(10)
+
+        self.txt_busca = QLineEdit()
+        self.txt_busca.setObjectName("googleSearch")
+        self.txt_busca.setPlaceholderText("Pesquisar colchão, código ou modelo...")
+        self.txt_busca.setClearButtonEnabled(True)
+
+        self.completer = QCompleter(self)
+        self.completer.setCaseSensitivity(Qt.CaseInsensitive)
+        self.completer.setFilterMode(Qt.MatchContains)
+        self.completer.setCompletionMode(QCompleter.PopupCompletion)
+        self.completer.setMaxVisibleItems(8)
+        self.completer.activated.connect(self._on_sugestao_selecionada)
+        self.txt_busca.setCompleter(self.completer)
+        self.txt_busca.textChanged.connect(self._aplicar_filtros)
+
+        self.cmb_categoria = QComboBox()
+        self.cmb_categoria.setFixedWidth(150)
+        self._repopular_categorias()
+        self.cmb_categoria.currentTextChanged.connect(self._aplicar_filtros)
+
+        self.cmb_ordem = QComboBox()
+        self.cmb_ordem.setFixedWidth(175)
+        self.cmb_ordem.addItems([
+            "Relevância",
+            "Menor preço",
+            "Maior preço",
+            "Nome (A–Z)",
+        ])
+        self.cmb_ordem.currentTextChanged.connect(self._aplicar_filtros)
+
+        btn_atualizar = QPushButton("Atualizar")
+        btn_atualizar.setObjectName("btnSecondary")
+        btn_atualizar.setToolTip("Sincronizar catálogo com o banco via API")
+        btn_atualizar.setCursor(QCursor(Qt.PointingHandCursor))
+        btn_atualizar.clicked.connect(lambda: self.carregar_da_api(silencioso=False))
+
+        btn_limpar = QPushButton("Limpar")
+        btn_limpar.setObjectName("btnSecondary")
+        btn_limpar.setCursor(QCursor(Qt.PointingHandCursor))
+        btn_limpar.clicked.connect(self._limpar_filtros)
+
+        bar_layout.addWidget(self.txt_busca, 1)
+        bar_layout.addWidget(self.cmb_categoria)
+        bar_layout.addWidget(self.cmb_ordem)
+        bar_layout.addWidget(btn_atualizar)
+        bar_layout.addWidget(btn_limpar)
+        root.addWidget(search_card)
+
+        info_row = QHBoxLayout()
+        self.lbl_resultados = QLabel()
+        self.lbl_resultados.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 12px; font-weight: 600;")
+        info_row.addWidget(self.lbl_resultados)
+        info_row.addStretch()
+        root.addLayout(info_row)
+
+        self.grid_container = QWidget()
+        self.grid_layout = QGridLayout(self.grid_container)
+        self.grid_layout.setContentsMargins(2, 2, 2, 2)
+        self.grid_layout.setSpacing(14)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setWidget(self.grid_container)
+        root.addWidget(self.scroll, 1)
+
+        # --- BARRA DE PAGINAÇÃO ---
+        pag_row = QHBoxLayout()
+        pag_row.setSpacing(10)
+
+        self.btn_pagina_anterior = QPushButton("◀ Anterior")
+        self.btn_pagina_anterior.setObjectName("btnSecondary")
+        self.btn_pagina_anterior.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_pagina_anterior.clicked.connect(self._ir_pagina_anterior)
+
+        self.lbl_paginacao = QLabel("Página 1 de 1")
+        self.lbl_paginacao.setAlignment(Qt.AlignCenter)
+        self.lbl_paginacao.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 12px; font-weight: 700;")
+
+        self.btn_pagina_proxima = QPushButton("Próxima ▶")
+        self.btn_pagina_proxima.setObjectName("btnSecondary")
+        self.btn_pagina_proxima.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_pagina_proxima.clicked.connect(self._ir_pagina_proxima)
+
+        pag_row.addStretch()
+        pag_row.addWidget(self.btn_pagina_anterior)
+        pag_row.addWidget(self.lbl_paginacao)
+        pag_row.addWidget(self.btn_pagina_proxima)
+        pag_row.addStretch()
+        root.addLayout(pag_row)
+
+    def _total_paginas(self) -> int:
+        if not self._filtrados:
+            return 1
+        return max(1, math.ceil(len(self._filtrados) / ITENS_POR_PAGINA))
+
+    def _ir_pagina_anterior(self):
+        if self._pagina_atual > 1:
+            self._pagina_atual -= 1
+            self._renderizar_grade()
+            self.scroll.verticalScrollBar().setValue(0)
+
+    def _ir_pagina_proxima(self):
+        if self._pagina_atual < self._total_paginas():
+            self._pagina_atual += 1
+            self._renderizar_grade()
+            self.scroll.verticalScrollBar().setValue(0)
+
+    def _atualizar_controles_paginacao(self):
+        total = self._total_paginas()
+        if self._pagina_atual > total:
+            self._pagina_atual = total
+        if self._pagina_atual < 1:
+            self._pagina_atual = 1
+
+        self.lbl_paginacao.setText(f"Página {self._pagina_atual} de {total}")
+        self.btn_pagina_anterior.setEnabled(self._pagina_atual > 1)
+        self.btn_pagina_proxima.setEnabled(self._pagina_atual < total)
+
+    def _repopular_categorias(self):
+        atual = self.cmb_categoria.currentText() if hasattr(self, "cmb_categoria") else "Todas"
+        categorias = sorted({p.get("categoria", "Geral") for p in self._catalogo})
+        self.cmb_categoria.blockSignals(True)
+        self.cmb_categoria.clear()
+        self.cmb_categoria.addItem("Todas")
+        self.cmb_categoria.addItems(categorias)
+        idx = self.cmb_categoria.findText(atual)
+        self.cmb_categoria.setCurrentIndex(idx if idx >= 0 else 0)
+        self.cmb_categoria.blockSignals(False)
+
+    def _atualizar_completer(self):
+        sugestoes = [f"{p['codigo']} - {p['descricao']}" for p in self._catalogo]
+        self.completer.setModel(QStringListModel(sugestoes, self.completer))
+
+    def _on_sugestao_selecionada(self, texto: str):
+        codigo = texto.split(" - ", 1)[0].strip()
+        self.txt_busca.setText(codigo)
+        self._aplicar_filtros()
+
+    def _limpar_filtros(self):
+        self.txt_busca.clear()
+        self.cmb_categoria.setCurrentIndex(0)
+        self.cmb_ordem.setCurrentIndex(0)
+
+    def _aplicar_filtros(self):
+        termo = self.txt_busca.text().strip().lower().replace(" - ", " ")
+        tokens = [t for t in termo.split() if t]
+        cat = self.cmb_categoria.currentText()
+        ordem = self.cmb_ordem.currentText()
+
+        itens = []
+        for p in self._catalogo:
+            if cat != "Todas" and p.get("categoria", "Geral") != cat:
+                continue
+            if tokens:
+                alvo = f"{p.get('codigo', '')} {p.get('descricao', '')} {p.get('categoria', '')}".lower()
+                if not all(tok in alvo for tok in tokens):
+                    continue
+            itens.append(p)
+
+        if ordem == "Menor preço":
+            itens.sort(key=lambda x: float(x.get("preco", 0.0)))
+        elif ordem == "Maior preço":
+            itens.sort(key=lambda x: float(x.get("preco", 0.0)), reverse=True)
+        elif ordem == "Nome (A–Z)":
+            itens.sort(key=lambda x: str(x.get("descricao", "")).lower())
+
+        self._filtrados = itens
+        self._pagina_atual = 1
+        self._renderizar_grade()
+
+    def _atualizar_rotulo_resultados(self):
+        qtd = len(self._filtrados)
+        sufixo = " (falha ao consultar API)" if self._usando_fallback_api else ""
+        if qtd > 0:
+            inicio = (self._pagina_atual - 1) * ITENS_POR_PAGINA + 1
+            fim = min(self._pagina_atual * ITENS_POR_PAGINA, qtd)
+            self.lbl_resultados.setText(f"{qtd} produto(s) encontrado(s) — exibindo {inicio}–{fim}{sufixo}")
+        else:
+            self.lbl_resultados.setText(f"0 produto(s) encontrado(s){sufixo}")
+
+    def _renderizar_grade(self):
+        while self.grid_layout.count():
+            item = self.grid_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._cards.clear()
+
+        self._atualizar_controles_paginacao()
+
+        if not self._filtrados:
+            msg = (
+                "Não foi possível consultar o banco via API. Verifique o servidor e clique em Atualizar."
+                if self._usando_fallback_api
+                else "Nenhum produto encontrado para o filtro informado."
+            )
+            vazio = QLabel(msg)
+            vazio.setAlignment(Qt.AlignCenter)
+            vazio.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 13px; padding: 32px;")
+            self.grid_layout.addWidget(vazio, 0, 0, 1, COLUNAS_GRADE)
+            self._atualizar_rotulo_resultados()
+            return
+
+        inicio = (self._pagina_atual - 1) * ITENS_POR_PAGINA
+        fim = inicio + ITENS_POR_PAGINA
+        pagina_itens = self._filtrados[inicio:fim]
+
+        for col in range(COLUNAS_GRADE):
+            self.grid_layout.setColumnStretch(col, 1)
+
+        for idx, produto in enumerate(pagina_itens):
+            row = idx // COLUNAS_GRADE
+            col = idx % COLUNAS_GRADE
+            card = ProdutoCard(produto)
+            card.detalhes_clicked.connect(self._abrir_detalhes)
+            self.grid_layout.addWidget(card, row, col)
+            self._cards.append(card)
+
+        self._atualizar_rotulo_resultados()
+
+    def _abrir_detalhes(self, produto: dict):
+        dialog = DetalheProdutoDialog(produto, self)
+        dialog.exec()

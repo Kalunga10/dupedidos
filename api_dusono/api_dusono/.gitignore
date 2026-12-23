@@ -1,0 +1,33 @@
+# Ambientes virtuais e caches Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+.pytest_cache/
+
+# Segredos e variáveis de ambiente
+.env
+.env.*
+*.key
+*.pem
+
+# Django / SQLite / mídia local
+*.sqlite3
+*.sqlite3-journal
+db.sqlite3
+/api_dusono/media/
+/api_dusono/staticfiles/
+
+# Editores e sistema
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# Logs e builds locais
+*.log
+dist/
+build/

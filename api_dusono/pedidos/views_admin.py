@@ -1,4 +1,5 @@
 from decimal import Decimal, InvalidOperation
+import logging
 import re
 import secrets
 from django.contrib import messages
@@ -12,11 +13,17 @@ from contas.models import ApiClientKey, Parceiro
 from estoques.models import AcertoEstoque
 from pedidos.models import Pedido
 
+logger = logging.getLogger(__name__)
+
 STATUS_CONSOME_CREDITO = ("Criado", "Em análise", "Em rota", "Entregue", "Faturado")
 
 
 def _somente_digitos(valor: str) -> str:
     return re.sub(r"\D", "", valor or "")
+
+
+def _tem_campo(model, nome: str) -> bool:
+    return any(f.name == nome for f in model._meta.fields)
 
 
 def _fmt_brl(valor: Decimal) -> str:
@@ -81,23 +88,50 @@ def admin_dashboard_view(request):
             else:
                 pedido.chave_nf = chave
                 pedido.status = getattr(Pedido, "STATUS_FATURADO", "Faturado")
-                pedido.save(update_fields=["chave_nf", "status", "atualizado_em"])
+                campos = ["chave_nf", "status"]
+                if _tem_campo(Pedido, "atualizado_em"):
+                    pedido.atualizado_em = timezone.now()
+                    campos.append("atualizado_em")
+                pedido.save(update_fields=campos)
                 _recalcular_credito_cnpj(pedido.parceiro_cnpj)
                 messages.success(request, f"Pedido {pedido.numero} faturado.")
 
         elif acao == "alterar_status_pedido":
             pedido = get_object_or_404(Pedido, pk=request.POST.get("pedido_id"))
             novo_status = (request.POST.get("status") or "").strip()
-            if novo_status == getattr(Pedido, "STATUS_FATURADO", "Faturado") and len(_somente_digitos(pedido.chave_nf)) != 44:
-                messages.error(request, "Registe uma chave NF-e de 44 dígitos antes de faturar.")
+            status_faturado = getattr(Pedido, "STATUS_FATURADO", "Faturado")
+            status_entregue = getattr(Pedido, "STATUS_ENTREGUE", "Entregue")
+
+            if not novo_status:
+                messages.error(request, "Informe um status válido.")
+            elif novo_status == status_faturado and len(_somente_digitos(pedido.chave_nf)) != 44:
+                messages.error(request, "Registre uma chave NF-e de 44 dígitos antes de faturar.")
             else:
-                pedido.status = novo_status
-                campos = ["status", "atualizado_em"]
-                if novo_status == getattr(Pedido, "STATUS_ENTREGUE", "Entregue") and hasattr(pedido, "estoque_incorporado_em") and not pedido.estoque_incorporado_em:
-                    pedido.estoque_incorporado_em = timezone.now()
-                    campos.append("estoque_incorporado_em")
-                pedido.save(update_fields=campos)
-                _recalcular_credito_cnpj(pedido.parceiro_cnpj)
+                with transaction.atomic():
+                    pedido.status = novo_status
+                    campos = ["status"]
+                    if _tem_campo(Pedido, "atualizado_em"):
+                        pedido.atualizado_em = timezone.now()
+                        campos.append("atualizado_em")
+                    if (
+                        novo_status == status_entregue
+                        and _tem_campo(Pedido, "estoque_incorporado_em")
+                        and not pedido.estoque_incorporado_em
+                    ):
+                        pedido.estoque_incorporado_em = timezone.now()
+                        campos.append("estoque_incorporado_em")
+                    pedido.save(update_fields=campos)
+
+                    if novo_status == status_entregue:
+                        try:
+                            from estoques.services import incorporar_pedido_entregue
+                            incorporar_pedido_entregue(pedido)
+                        except ImportError:
+                            logger.warning("estoques.services.incorporar_pedido_entregue não encontrado.")
+                        except ValueError as exc:
+                            messages.warning(request, f"Entrega salva, mas estoque avisou: {exc}")
+
+                    _recalcular_credito_cnpj(pedido.parceiro_cnpj)
                 messages.success(request, f"Pedido {pedido.numero} atualizado para {novo_status}.")
 
         elif acao == "salvar_parceiro":
@@ -108,7 +142,11 @@ def admin_dashboard_view(request):
             else:
                 parceiro.limite_credito = limite
                 parceiro.ativo = request.POST.get("ativo") == "on"
-                parceiro.save(update_fields=["limite_credito", "ativo"])
+                campos = ["limite_credito", "ativo"]
+                if _tem_campo(Parceiro, "atualizado_em"):
+                    parceiro.atualizado_em = timezone.now()
+                    campos.append("atualizado_em")
+                parceiro.save(update_fields=campos)
                 _recalcular_credito_cnpj(parceiro.cnpj)
                 messages.success(request, f"Parceiro {parceiro.nome_fantasia} atualizado.")
 
@@ -121,14 +159,19 @@ def admin_dashboard_view(request):
 
         elif acao == "rotacionar_api_key":
             client = get_object_or_404(ApiClientKey, pk=request.POST.get("client_id"))
-            nova_key = f"ds_live_{secrets.token_urlsafe(24)}"
-            if hasattr(ApiClientKey, "hash_key"):
+            if not hasattr(ApiClientKey, "hash_key"):
+                messages.error(request, "ApiClientKey não possui método hash_key.")
+            else:
+                nova_key = f"ds_live_{secrets.token_urlsafe(24)}"
                 client.chave_hash = ApiClientKey.hash_key(nova_key)
                 campos = ["chave_hash"]
                 for attr in ("prefixo", "prefixo_chave", "key_prefix"):
-                    if hasattr(client, attr):
+                    if _tem_campo(ApiClientKey, attr):
                         setattr(client, attr, nova_key[:12])
                         campos.append(attr)
+                if _tem_campo(ApiClientKey, "atualizado_em"):
+                    client.atualizado_em = timezone.now()
+                    campos.append("atualizado_em")
                 client.save(update_fields=campos)
                 messages.warning(request, f"Nova API Key de {client.nome_cliente}: {nova_key}")
 
@@ -138,7 +181,11 @@ def admin_dashboard_view(request):
                 if acerto.status != AcertoEstoque.STATUS_FECHADO:
                     acerto.status = AcertoEstoque.STATUS_FECHADO
                     acerto.fechado_em = timezone.now()
-                    acerto.save(update_fields=["status", "fechado_em"])
+                    campos = ["status", "fechado_em"]
+                    if _tem_campo(AcertoEstoque, "atualizado_em"):
+                        acerto.atualizado_em = timezone.now()
+                        campos.append("atualizado_em")
+                    acerto.save(update_fields=campos)
                 if hasattr(acerto, "virar_saldo_para_proximo_periodo") and not getattr(acerto, "saldo_virado_em", None):
                     acerto.virar_saldo_para_proximo_periodo(usar_contagem=True, incluir_zerados=True)
             messages.success(request, f"Acerto {acerto.periodo} fechado e saldo virado.")
@@ -147,13 +194,16 @@ def admin_dashboard_view(request):
             produto = get_object_or_404(Produto, pk=request.POST.get("produto_id"))
             preco = _parse_decimal(request.POST.get("preco"))
             campos = []
-            if preco is not None and hasattr(produto, "preco"):
+            if preco is not None and _tem_campo(Produto, "preco"):
                 produto.preco = preco
                 campos.append("preco")
-            if hasattr(produto, "ativo"):
+            if _tem_campo(Produto, "ativo"):
                 produto.ativo = request.POST.get("ativo") == "on"
                 campos.append("ativo")
             if campos:
+                if _tem_campo(Produto, "atualizado_em"):
+                    produto.atualizado_em = timezone.now()
+                    campos.append("atualizado_em")
                 produto.save(update_fields=campos)
                 messages.success(request, f"Produto {produto.codigo} atualizado.")
 

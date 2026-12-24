@@ -6,31 +6,96 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from contas.models import Parceiro
+from contas.auth_client import validar_api_key
+from contas.models import ApiClientKey, Parceiro
 from .models import VendaDiaria
 from .serializers import VendaDiariaSerializer
 
 
-def _resolver_parceiro(request):
-    parceiro_id = (
-        request.query_params.get("parceiro_id")
-        or request.data.get("parceiro_id")
-        or getattr(getattr(request, "user", None), "parceiro_id", None)
+def _obter_api_client_key(request):
+    raw_key = (request.headers.get("X-API-KEY") or "").strip()
+    if not raw_key:
+        return None, "API Key não informada no header X-API-KEY."
+    ok, msg, client = validar_api_key(raw_key)
+    if not ok or client is None:
+        return None, msg or "API Key inválida ou inativa."
+    return client, ""
+
+
+def _is_admin_client(client: ApiClientKey, request) -> bool:
+    if getattr(client, "is_admin", False):
+        return True
+    if getattr(client, "escopo", None) == ApiClientKey.ESCOPO_ADMIN and client.parceiro_id is None:
+        return True
+    user = getattr(request, "user", None)
+    return bool(
+        user is not None
+        and getattr(user, "is_authenticated", False)
+        and (getattr(user, "is_staff", False) or getattr(user, "is_superuser", False))
     )
-    if parceiro_id:
-        return Parceiro.objects.filter(pk=parceiro_id).first()
-    return None
+
+
+def _resolver_parceiro_para_escrita(request, client: ApiClientKey):
+    raw_id = (
+        request.query_params.get("parceiro_id")
+        or (request.data.get("parceiro_id") if isinstance(request.data, dict) else None)
+    )
+
+    if _is_admin_client(client, request):
+        if not raw_id:
+            return None, "parceiro_id é obrigatório para chave administrativa."
+        parceiro = Parceiro.objects.filter(pk=raw_id, ativo=True).first()
+        if parceiro is None:
+            return None, "Parceiro informado não encontrado ou inativo."
+        return parceiro, ""
+
+    if client.parceiro_id is None or client.parceiro is None:
+        return None, "API Key não está vinculada a um parceiro."
+
+    if raw_id is not None and str(raw_id).strip() != "" and str(raw_id).strip() != str(client.parceiro_id):
+        return None, "Acesso negado para o parceiro informado."
+
+    return client.parceiro, ""
 
 
 class VendasDiariasView(APIView):
+    authentication_classes = []
     permission_classes = [AllowAny]
 
     def get(self, request):
-        qs = VendaDiaria.objects.select_related("parceiro")
+        client, erro = _obter_api_client_key(request)
+        if client is None:
+            return Response({"detail": erro}, status=status.HTTP_401_UNAUTHORIZED)
 
-        parceiro = _resolver_parceiro(request)
-        if parceiro is not None:
-            qs = qs.filter(parceiro=parceiro)
+        qs = VendaDiaria.objects.select_related("parceiro")
+        raw_id = request.query_params.get("parceiro_id")
+
+        if _is_admin_client(client, request):
+            if raw_id:
+                parceiro = Parceiro.objects.filter(pk=raw_id).first()
+                if parceiro is None:
+                    return Response(
+                        {
+                            "resultados": [],
+                            "total_lancamentos": 0,
+                            "total_valor": "0.00",
+                            "total_quantidade": 0,
+                        },
+                        status=status.HTTP_200_OK,
+                    )
+                qs = qs.filter(parceiro=parceiro)
+        else:
+            if client.parceiro_id is None or client.parceiro is None:
+                return Response(
+                    {"detail": "API Key sem parceiro vinculado."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            if raw_id is not None and str(raw_id).strip() != "" and str(raw_id).strip() != str(client.parceiro_id):
+                return Response(
+                    {"detail": "Acesso negado para o parceiro informado."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            qs = qs.filter(parceiro=client.parceiro)
 
         mes = request.query_params.get("mes")
         ano = request.query_params.get("ano")
@@ -62,12 +127,18 @@ class VendasDiariasView(APIView):
         )
 
     def post(self, request):
-        parceiro = _resolver_parceiro(request)
+        client, erro = _obter_api_client_key(request)
+        if client is None:
+            return Response({"detail": erro}, status=status.HTTP_401_UNAUTHORIZED)
+
+        parceiro, erro_parceiro = _resolver_parceiro_para_escrita(request, client)
         if parceiro is None:
-            return Response(
-                {"detail": "parceiro_id é obrigatório."},
-                status=status.HTTP_400_BAD_REQUEST,
+            status_code = (
+                status.HTTP_403_FORBIDDEN
+                if "negado" in erro_parceiro.lower()
+                else status.HTTP_400_BAD_REQUEST
             )
+            return Response({"detail": erro_parceiro}, status=status_code)
 
         data_raw = request.data.get("data")
         try:
@@ -98,7 +169,18 @@ class VendasDiariasView(APIView):
                 status=status.HTTP_409_CONFLICT,
             )
 
-        quantidade_obj = int(request.data.get("quantidade", 1 if valor_obj > 0 else 0) or 0)
+        quantidade_raw = request.data.get("quantidade")
+        if quantidade_raw is None or str(quantidade_raw).strip() == "":
+            quantidade_obj = 1 if valor_obj > 0 else 0
+        else:
+            try:
+                quantidade_obj = int(quantidade_raw)
+            except (TypeError, ValueError):
+                return Response(
+                    {"detail": "Quantidade inválida."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         observacao_obj = str(request.data.get("observacao", "") or "").strip()
 
         venda = VendaDiaria.objects.create(

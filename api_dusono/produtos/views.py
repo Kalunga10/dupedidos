@@ -3,9 +3,28 @@ from decimal import Decimal, InvalidOperation
 from django.db import IntegrityError
 from django.db.models import Q
 from django.http import JsonResponse
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from contas.auth_client import validar_api_key
+from contas.models import ApiClientKey
 from .models import Produto
+
+
+def _tem_campo(model, nome: str) -> bool:
+    return any(f.name == nome for f in model._meta.fields)
+
+
+def _is_admin_client(client: ApiClientKey, request) -> bool:
+    if getattr(client, "is_admin", False):
+        return True
+    if getattr(client, "escopo", None) == ApiClientKey.ESCOPO_ADMIN and getattr(client, "parceiro_id", None) is None:
+        return True
+    user = getattr(request, "user", None)
+    return bool(
+        user is not None
+        and getattr(user, "is_authenticated", False)
+        and (getattr(user, "is_staff", False) or getattr(user, "is_superuser", False))
+    )
 
 
 def _serializar_produto(p: Produto, request=None) -> dict:
@@ -110,6 +129,12 @@ def produtos_collection_view(request):
         )
 
     if request.method == "POST":
+        if not _is_admin_client(client, request):
+            return JsonResponse(
+                {"message": "Apenas credenciais administrativas podem cadastrar produtos."},
+                status=403,
+            )
+
         try:
             body = json.loads(request.body.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
@@ -191,6 +216,12 @@ def produto_detail_view(request, produto_id: int):
         return JsonResponse({"produto": _serializar_produto(produto, request)}, status=200)
 
     if request.method in ("PUT", "PATCH"):
+        if not _is_admin_client(client, request):
+            return JsonResponse(
+                {"message": "Apenas credenciais administrativas podem alterar produtos."},
+                status=403,
+            )
+
         try:
             body = json.loads(request.body.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
@@ -254,7 +285,10 @@ def produto_detail_view(request, produto_id: int):
             campos.append("ativo")
 
         produto.atualizado_por = _resolver_autor(client, body)
-        campos.extend(["atualizado_por", "atualizado_em"])
+        campos.append("atualizado_por")
+        if _tem_campo(Produto, "atualizado_em"):
+            produto.atualizado_em = timezone.now()
+            campos.append("atualizado_em")
 
         try:
             produto.save(update_fields=campos)

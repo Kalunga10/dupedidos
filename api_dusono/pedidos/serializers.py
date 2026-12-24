@@ -1,14 +1,19 @@
 import re
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework import serializers
 
+from contas.models import ApiClientKey
 from .models import ItemPedido, Pedido
 
 
 def _somente_digitos(valor: str) -> str:
     return re.sub(r"\D", "", valor or "")
+
+
+def _pedido_tem_campo(nome: str) -> bool:
+    return any(f.name == nome for f in Pedido._meta.fields)
 
 
 def _gerar_proximo_numero_pedido(data_ref) -> str:
@@ -95,6 +100,17 @@ class PedidoSerializer(serializers.ModelSerializer):
         return dias[obj.dia_criacao.weekday()]
 
     def _usuario_interno_request(self, request) -> bool:
+        if request is None:
+            return False
+
+        client_key = getattr(request, "api_client_key", None) or getattr(request, "api_client", None)
+        if client_key is not None and getattr(client_key, "ativo", False):
+            if getattr(client_key, "is_admin", False) or (
+                getattr(client_key, "escopo", None) == ApiClientKey.ESCOPO_ADMIN
+                and getattr(client_key, "parceiro_id", None) is None
+            ):
+                return True
+
         user = getattr(request, "user", None)
         return bool(
             user is not None
@@ -170,7 +186,14 @@ class PedidoSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"itens": "Informe pelo menos um item no pedido."})
 
         request = self.context.get("request")
-        cnpj, loja_nome = self._resolver_parceiro_request(request) if request else ("", "")
+        cnpj_auth, loja_nome_auth = self._resolver_parceiro_request(request) if request else ("", "")
+
+        cnpj_extra = _somente_digitos(validated_data.pop("parceiro_cnpj", "") or "")
+        loja_extra = str(validated_data.pop("loja_nome", "") or "").strip()
+
+        cnpj = cnpj_auth or (cnpj_extra if self._usuario_interno_request(request) else "")
+        loja_nome = loja_nome_auth or loja_extra
+
         if not cnpj:
             raise serializers.ValidationError(
                 {"parceiro_cnpj": "Não foi possível identificar o CNPJ do parceiro autenticado."}
@@ -178,8 +201,43 @@ class PedidoSerializer(serializers.ModelSerializer):
 
         validated_data.pop("status", None)
         validated_data.pop("chave_nf", None)
+        validated_data.pop("parceiro", None)
         numero_informado = (validated_data.pop("numero", "") or "").strip()
         data_ref = timezone.localdate()
+
+        itens_validados = []
+        for idx, item in enumerate(itens_data, start=1):
+            try:
+                quantidade = int(item.get("quantidade", 1))
+            except (TypeError, ValueError):
+                raise serializers.ValidationError(
+                    {"itens": f"Quantidade inválida no item #{idx}."}
+                )
+            if quantidade <= 0:
+                raise serializers.ValidationError(
+                    {"itens": f"Quantidade deve ser maior que zero no item #{idx}."}
+                )
+
+            try:
+                preco_congelado = Decimal(str(item.get("preco_congelado", "0.00")).replace(",", "."))
+            except (InvalidOperation, TypeError, ValueError):
+                raise serializers.ValidationError(
+                    {"itens": f"Preço inválido no item #{idx}."}
+                )
+            if preco_congelado < 0:
+                raise serializers.ValidationError(
+                    {"itens": f"Preço não pode ser negativo no item #{idx}."}
+                )
+
+            itens_validados.append(
+                {
+                    "produto_id": item.get("produto_id"),
+                    "codigo": str(item.get("codigo", "")).strip().upper(),
+                    "descricao": str(item.get("descricao", "")).strip(),
+                    "quantidade": quantidade,
+                    "preco_congelado": preco_congelado,
+                }
+            )
 
         pedido = None
         if numero_informado and not Pedido.objects.filter(numero=numero_informado).exists():
@@ -219,22 +277,23 @@ class PedidoSerializer(serializers.ModelSerializer):
             )
 
         total = Decimal("0.00")
-        for item in itens_data:
-            produto_id = item.get("produto_id")
-            quantidade = int(item.get("quantidade", 1))
-            preco_congelado = Decimal(str(item.get("preco_congelado", "0.00")))
+        for item in itens_validados:
             item_obj = ItemPedido.objects.create(
                 pedido=pedido,
-                produto_id=produto_id,
-                codigo=str(item.get("codigo", "")).strip().upper(),
-                descricao=str(item.get("descricao", "")).strip(),
-                quantidade=quantidade,
-                preco_congelado=preco_congelado,
+                produto_id=item["produto_id"],
+                codigo=item["codigo"],
+                descricao=item["descricao"],
+                quantidade=item["quantidade"],
+                preco_congelado=item["preco_congelado"],
             )
             total += item_obj.subtotal
 
         pedido.total_congelado = total
-        pedido.save(update_fields=["total_congelado", "atualizado_em"])
+        campos = ["total_congelado"]
+        if _pedido_tem_campo("atualizado_em"):
+            pedido.atualizado_em = timezone.now()
+            campos.append("atualizado_em")
+        pedido.save(update_fields=campos)
         return pedido
 
     def update(self, instance, validated_data):

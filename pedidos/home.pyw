@@ -59,7 +59,7 @@ LOGO_GLOW_ENABLED = True
 class DusonoApiClient:
     def __init__(self, base_url: str, api_key: str, token: str = "", parceiro: dict | None = None):
         self.base_url = base_url.rsplit("/api/v1/login", 1)[0].rstrip("/")
-        self.api_key = api_key
+        self.api_key = (api_key or "").strip()
         self.token = token
         self._parceiro = dict(parceiro) if isinstance(parceiro, dict) else {}
 
@@ -286,11 +286,15 @@ class LoginWorker(QThread):
 
     def __init__(self, username, password, api_key):
         super().__init__()
-        self.username = username.strip()
-        self.password = password
-        self.api_key = api_key.strip()
+        self.username = (username or "").strip()
+        self.password = password or ""
+        self.api_key = (api_key or "").strip()
 
     def run(self):
+        if not self.api_key:
+            self.finished.emit(False, "API Key não informada.", {})
+            return
+
         try:
             payload = {
                 "usuario": self.username,
@@ -342,7 +346,7 @@ class ApiKeyDialog(QDialog):
             Qt.Dialog | Qt.CustomizeWindowHint | Qt.WindowTitleHint | Qt.WindowCloseButtonHint
         )
         self.setModal(True)
-        self.api_key = current_key
+        self.api_key = (current_key or "").strip()
         self._build_ui()
 
     def _build_ui(self):
@@ -455,9 +459,10 @@ class LoginWindow(QWidget):
     def __init__(self, initial_email: str = DEFAULT_LOGIN_EMAIL, initial_profile: str = "logista"):
         super().__init__()
         self.settings = QSettings("DuSono", "SistemaLogin")
-        self.api_key = self.settings.value("api_key", "")
         self.initial_email = initial_email
-        self.initial_profile = initial_profile if initial_profile in ("logista", "fábrica") else "logista"
+        norm_profile = (initial_profile or "logista").strip().lower()
+        self.initial_profile = "fabrica" if norm_profile in ("fabrica", "fábrica") else "logista"
+        self.api_key = ""
         self.worker = None
         self.main_window = None
         self._login_succeeded = False
@@ -472,7 +477,26 @@ class LoginWindow(QWidget):
         )
 
         self._build_ui()
+        self._load_api_key_for_profile()
         self._update_key_status()
+
+    def _settings_key_name(self) -> str:
+        return "api_key_fabrica" if self._current_profile() == "fabrica" else "api_key_logista"
+
+    def _load_api_key_for_profile(self):
+        key_name = self._settings_key_name()
+        value = str(self.settings.value(key_name, "") or "").strip()
+        if not value and self._current_profile() == "logista":
+            # Compatibilidade com chave antiga salva antes da separação por perfil
+            value = str(self.settings.value("api_key", "") or "").strip()
+        self.api_key = value
+
+    def _save_api_key_for_profile(self, key: str):
+        clean = (key or "").strip()
+        self.api_key = clean
+        self.settings.setValue(self._settings_key_name(), clean)
+        if self._current_profile() == "logista":
+            self.settings.setValue("api_key", clean)
 
     def _resolve_logo_path(self) -> Path:
         path = Path(LOGO_PATH)
@@ -651,7 +675,7 @@ class LoginWindow(QWidget):
         self.profile_group.addButton(self.radio_logista)
         self.profile_group.addButton(self.radio_fabrica)
 
-        if self.initial_profile == "Fábrica":
+        if self.initial_profile == "fabrica":
             self.radio_fabrica.setChecked(True)
         else:
             self.radio_logista.setChecked(True)
@@ -741,22 +765,24 @@ class LoginWindow(QWidget):
 
     def _on_profile_changed(self):
         self.lbl_feedback.setText("")
+        self._load_api_key_for_profile()
+        self._update_key_status()
 
     def _update_key_status(self):
+        perfil_txt = "Fábrica" if self._current_profile() == "fabrica" else "Logista"
         if self.api_key:
-            self.lbl_key_status.setText("● API Key configurada")
+            self.lbl_key_status.setText(f"● API Key ({perfil_txt}) configurada")
             self.lbl_key_status.setStyleSheet("color: #16A34A; font-size: 12px; font-weight: bold;")
             self.btn_key.setText("Alterar Key")
         else:
-            self.lbl_key_status.setText("● API Key pendente")
+            self.lbl_key_status.setText(f"● API Key ({perfil_txt}) pendente")
             self.lbl_key_status.setStyleSheet(f"color: {COLOR_ERROR}; font-size: 12px; font-weight: bold;")
             self.btn_key.setText("🔑 Informar Key")
 
     def open_key_dialog(self):
         dialog = ApiKeyDialog(current_key=self.api_key, parent=self)
         if dialog.exec() == QDialog.Accepted:
-            self.api_key = dialog.api_key
-            self.settings.setValue("api_key", self.api_key)
+            self._save_api_key_for_profile(dialog.api_key)
             self._update_key_status()
             self.lbl_feedback.setText("")
 

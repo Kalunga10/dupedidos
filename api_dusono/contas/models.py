@@ -1,51 +1,36 @@
 import hashlib
-import re
-import secrets
+import hmac
 from decimal import Decimal
+from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
-from django.core.exceptions import ValidationError
 from django.db import models
-from django.utils import timezone
-
-
-def somente_digitos(valor: str) -> str:
-    return re.sub(r"\D", "", valor or "")
 
 
 class Parceiro(models.Model):
-    razao_social = models.CharField(max_length=160)
-    nome_fantasia = models.CharField(max_length=160, blank=True)
-    cnpj = models.CharField(
-        max_length=18,
-        unique=True,
-        help_text="CNPJ da empresa (somente dígitos ou formatado).",
-    )
-
-    endereco = models.CharField(max_length=180, blank=True)
-    cidade = models.CharField(max_length=100, blank=True)
-    cep = models.CharField(max_length=10, blank=True)
-    estado = models.CharField(max_length=2, blank=True)
-
-    telefone = models.CharField(max_length=25, blank=True)
-    whatsapp = models.CharField(max_length=25, blank=True)
-
-    responsavel = models.CharField(max_length=140, blank=True)
-    telefone_responsavel = models.CharField(max_length=25, blank=True)
-
-    email = models.EmailField(blank=True)
-    login = models.CharField(max_length=100, unique=True)
-    senha = models.CharField(
-        max_length=128,
-        help_text="Armazenada com hash seguro (PBKDF2/Argon2 do Django).",
-    )
-
+    razao_social = models.CharField(max_length=200)
+    nome_fantasia = models.CharField(max_length=200, blank=True, default="")
+    cnpj = models.CharField(max_length=20, blank=True, default="")
+    endereco = models.CharField(max_length=255, blank=True, default="")
+    cidade = models.CharField(max_length=120, blank=True, default="")
+    cep = models.CharField(max_length=15, blank=True, default="")
+    estado = models.CharField(max_length=2, blank=True, default="")
+    telefone = models.CharField(max_length=30, blank=True, default="")
+    whatsapp = models.CharField(max_length=30, blank=True, default="")
+    responsavel = models.CharField(max_length=150, blank=True, default="")
+    telefone_responsavel = models.CharField(max_length=30, blank=True, default="")
+    email = models.EmailField(blank=True, default="")
+    login = models.CharField(max_length=120, unique=True)
+    senha_hash = models.CharField(max_length=255, blank=True, default="")
     limite_credito = models.DecimalField(
         max_digits=12,
         decimal_places=2,
         default=Decimal("0.00"),
-        help_text="Limite em dinheiro (R$).",
     )
-
+    credito_usado = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
     ativo = models.BooleanField(default=True)
     criado_em = models.DateTimeField(auto_now_add=True)
     atualizado_em = models.DateTimeField(auto_now=True)
@@ -53,135 +38,144 @@ class Parceiro(models.Model):
     class Meta:
         verbose_name = "Parceiro"
         verbose_name_plural = "Parceiros"
-        ordering = ["razao_social"]
-        indexes = [
-            models.Index(fields=["ativo", "estado", "cidade"]),
-        ]
+        ordering = ["id"]
 
-    def __str__(self) -> str:
-        nome = self.nome_fantasia.strip() or self.razao_social.strip()
-        return f"{nome} ({self.cnpj})"
+    def __str__(self):
+        return self.nome_fantasia or self.razao_social
 
     def set_senha(self, senha_plana: str) -> None:
-        self.senha = make_password(senha_plana)
+        self.senha_hash = make_password(senha_plana or "")
 
     def verificar_senha(self, senha_plana: str) -> bool:
-        if not self.senha:
+        if not self.senha_hash or not senha_plana:
             return False
-        return check_password(senha_plana, self.senha)
-
-    def clean(self) -> None:
-        cnpj_limpo = somente_digitos(self.cnpj)
-        if len(cnpj_limpo) != 14:
-            raise ValidationError({"cnpj": "Informe um CNPJ válido com 14 dígitos."})
-        self.cnpj = cnpj_limpo
-        self.estado = (self.estado or "").strip().upper()
-        self.cep = somente_digitos(self.cep)
-        self.telefone = somente_digitos(self.telefone)
-        self.whatsapp = somente_digitos(self.whatsapp)
-        self.telefone_responsavel = somente_digitos(self.telefone_responsavel)
-        self.login = (self.login or "").strip().lower()
-
-    def save(self, *args, **kwargs) -> None:
-        self.cnpj = somente_digitos(self.cnpj)
-        self.estado = (self.estado or "").strip().upper()
-        self.cep = somente_digitos(self.cep)
-        self.telefone = somente_digitos(self.telefone)
-        self.whatsapp = somente_digitos(self.whatsapp)
-        self.telefone_responsavel = somente_digitos(self.telefone_responsavel)
-        self.login = (self.login or "").strip().lower()
-
-        if self.senha and not self.senha.startswith(("pbkdf2_", "argon2$", "bcrypt$")):
-            self.set_senha(self.senha)
-
-        super().save(*args, **kwargs)
-
-    def gerar_api_key(self, nome_cliente: str = "", expira_em=None):
-        """Atalho para gerar uma nova API Key vinculada a este parceiro."""
-        nome = nome_cliente.strip() or (self.nome_fantasia.strip() or self.razao_social.strip())
-        return ApiClientKey.gerar_para_parceiro(
-            parceiro=self,
-            nome_cliente=nome,
-            expira_em=expira_em,
-        )
+        return check_password(senha_plana, self.senha_hash)
 
 
 class ApiClientKey(models.Model):
+    ESCOPO_PARCEIRO = "parceiro"
+    ESCOPO_FABRICA = "fabrica"
+    ESCOPO_ADMIN = "admin"
+    ESCOPO_CHOICES = (
+        (ESCOPO_PARCEIRO, "Parceiro (loja única)"),
+        (ESCOPO_FABRICA, "Fábrica (operação interna)"),
+        (ESCOPO_ADMIN, "Administrador (multi-loja)"),
+    )
+
+    PAPEL_NONE = ""
+    PAPEL_CONFERENTE = "conferente"
+    PAPEL_GERENTE = "gerente"
+    PAPEL_CHOICES = (
+        (PAPEL_NONE, "Não aplicável"),
+        (PAPEL_CONFERENTE, "Conferente"),
+        (PAPEL_GERENTE, "Gerente"),
+    )
+
+    nome_cliente = models.CharField(max_length=120)
+    prefixo = models.CharField(max_length=16, blank=True, default="")
+    chave_hash = models.CharField(max_length=64, unique=True)
     parceiro = models.ForeignKey(
         Parceiro,
         on_delete=models.CASCADE,
-        related_name="api_keys",
         null=True,
         blank=True,
+        related_name="api_keys",
+        help_text="Deixe em branco para chaves de fábrica ou administrativas (escopo=fabrica/admin).",
     )
-    nome_cliente = models.CharField(max_length=120)
-    prefixo = models.CharField(max_length=16, db_index=True, blank=True)
-    chave_hash = models.CharField(max_length=64, blank=True)
+    escopo = models.CharField(
+        max_length=20,
+        choices=ESCOPO_CHOICES,
+        default=ESCOPO_PARCEIRO,
+    )
+    papel = models.CharField(
+        max_length=20,
+        choices=PAPEL_CHOICES,
+        blank=True,
+        default=PAPEL_NONE,
+        help_text="Usado quando escopo=fabrica (conferente ou gerente).",
+    )
     ativo = models.BooleanField(default=True)
     expira_em = models.DateTimeField(null=True, blank=True)
-    criado_em = models.DateTimeField(auto_now_add=True)
     ultimo_uso = models.DateTimeField(null=True, blank=True)
+    criado_em = models.DateTimeField(auto_now_add=True)
+    atualizado_em = models.DateTimeField(auto_now=True)
 
     class Meta:
-        verbose_name = "Chave de Cliente"
-        verbose_name_plural = "Chaves de Clientes"
+        verbose_name = "API Client Key"
+        verbose_name_plural = "API Client Keys"
+        ordering = ["id"]
 
-    def __str__(self) -> str:
-        return f"{self.nome_cliente} ({self.prefixo}...)"
+    def __str__(self):
+        alvo = self.parceiro_id if self.parceiro_id is not None else self.escopo.upper()
+        detalhe = f":{self.papel}" if self.papel else ""
+        return f"{self.nome_cliente} ({alvo}) [{self.escopo}{detalhe}]"
 
-    @staticmethod
-    def gerar_chave_bruta(prefixo_ambiente: str = "ds_live") -> str:
-        return f"{prefixo_ambiente}_{secrets.token_urlsafe(24)}"
+    @property
+    def is_admin(self) -> bool:
+        if self.escopo == self.ESCOPO_ADMIN and self.parceiro_id is None:
+            return True
+        return self.escopo == self.ESCOPO_FABRICA and self.papel == self.PAPEL_GERENTE
+
+    @property
+    def is_fabrica(self) -> bool:
+        return self.escopo in (self.ESCOPO_FABRICA, self.ESCOPO_ADMIN)
+
+    @property
+    def is_conferente(self) -> bool:
+        return self.escopo == self.ESCOPO_FABRICA and self.papel in (
+            self.PAPEL_CONFERENTE,
+            self.PAPEL_GERENTE,
+        )
+
+    @property
+    def is_gerente(self) -> bool:
+        return self.is_admin
 
     @staticmethod
     def hash_key(raw_key: str) -> str:
-        return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+        return hashlib.sha256((raw_key or "").strip().encode("utf-8")).hexdigest()
 
-    @classmethod
-    def gerar_para_parceiro(
-        cls,
-        parceiro: Parceiro | None,
-        nome_cliente: str,
-        expira_em=None,
-        prefixo_ambiente: str = "ds_live",
-    ):
-        """Cria o registro com hash no banco e devolve (instancia, chave_bruta)."""
-        raw_key = cls.gerar_chave_bruta(prefixo_ambiente=prefixo_ambiente)
-        instancia = cls(
-            parceiro=parceiro,
-            nome_cliente=nome_cliente.strip(),
-            prefixo=raw_key[:12],
-            chave_hash=cls.hash_key(raw_key),
-            ativo=True,
-            expira_em=expira_em,
-        )
-        instancia.save()
-        return instancia, raw_key
-
-    def rotacionar_chave(self, prefixo_ambiente: str = "ds_live") -> str:
-        """Gera uma nova chave para este mesmo registro e devolve a chave em texto puro."""
-        raw_key = self.gerar_chave_bruta(prefixo_ambiente=prefixo_ambiente)
-        self.prefixo = raw_key[:12]
-        self.chave_hash = self.hash_key(raw_key)
-        self.ativo = True
-        self.save(update_fields=["prefixo", "chave_hash", "ativo"])
-        return raw_key
-
-    def save(self, *args, **kwargs) -> None:
-        if not self.chave_hash:
-            raw_key = self.gerar_chave_bruta()
-            self.prefixo = raw_key[:12]
-            self.chave_hash = self.hash_key(raw_key)
-            self._chave_gerada_temporaria = raw_key
-        elif self.prefixo:
-            self.prefixo = self.prefixo[:16]
-        super().save(*args, **kwargs)
-
-    def esta_valida(self) -> bool:
-        if not self.ativo:
+    def verificar_chave(self, raw_key: str) -> bool:
+        if not self.ativo or not raw_key:
             return False
-        if self.parceiro is not None and not self.parceiro.ativo:
-            return False
-        if self.expira_em and timezone.now() >= self.expira_em:
-            return False
-        return True
+        calculado = self.hash_key(raw_key)
+        return hmac.compare_digest(self.chave_hash, calculado)
+
+
+class UsuarioFabrica(models.Model):
+    PAPEL_CONFERENTE = ApiClientKey.PAPEL_CONFERENTE
+    PAPEL_GERENTE = ApiClientKey.PAPEL_GERENTE
+    PAPEL_CHOICES = (
+        (PAPEL_CONFERENTE, "Conferente"),
+        (PAPEL_GERENTE, "Gerente"),
+    )
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="perfil_fabrica",
+    )
+    papel = models.CharField(
+        max_length=20,
+        choices=PAPEL_CHOICES,
+        default=PAPEL_CONFERENTE,
+    )
+    ativo = models.BooleanField(default=True)
+    criado_em = models.DateTimeField(auto_now_add=True)
+    atualizado_em = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Usuário da Fábrica"
+        verbose_name_plural = "Usuários da Fábrica"
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"{self.user.get_username()} ({self.papel})"
+
+    @property
+    def is_gerente(self) -> bool:
+        return self.ativo and self.papel == self.PAPEL_GERENTE
+
+    @property
+    def is_conferente(self) -> bool:
+        return self.ativo and self.papel in (self.PAPEL_CONFERENTE, self.PAPEL_GERENTE)

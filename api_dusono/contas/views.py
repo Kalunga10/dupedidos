@@ -1,14 +1,15 @@
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import json
 import re
 import secrets
+from django.contrib.auth import authenticate
 from django.db import IntegrityError
 from django.db.models import Q, Sum
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_GET, require_POST
+from django.views.decorators.http import require_GET, require_POST, require_http_methods
 from .auth_client import validar_api_key
-from .models import ApiClientKey, Parceiro
+from .models import ApiClientKey, Parceiro, UsuarioFabrica
 
 STATUS_CONSOME_CREDITO = ("Criado", "Em análise", "Em rota", "Entregue", "Faturado")
 
@@ -17,10 +18,26 @@ def _somente_digitos(valor: str) -> str:
     return re.sub(r"\D", "", valor or "")
 
 
+def _to_decimal(valor, padrao: Decimal = Decimal("0.00")) -> Decimal:
+    if valor is None or valor == "":
+        return padrao
+    if isinstance(valor, Decimal):
+        return valor.quantize(Decimal("0.01"))
+    if isinstance(valor, (int, float)):
+        return Decimal(str(valor)).quantize(Decimal("0.01"))
+    texto = str(valor).strip().replace("R$", "").replace(" ", "")
+    if "," in texto and "." in texto:
+        texto = texto.replace(".", "").replace(",", ".")
+    elif "," in texto:
+        texto = texto.replace(",", ".")
+    try:
+        return Decimal(texto).quantize(Decimal("0.01"))
+    except InvalidOperation:
+        return padrao
+
+
 def _calcular_credito_usado(parceiro: Parceiro) -> Decimal:
-    atual = Decimal(str(getattr(parceiro, "credito_usado", "0.00") or "0.00")).quantize(
-        Decimal("0.01")
-    )
+    atual = _to_decimal(getattr(parceiro, "credito_usado", Decimal("0.00")))
     cnpj = _somente_digitos(getattr(parceiro, "cnpj", ""))
     if len(cnpj) != 14:
         return atual
@@ -37,7 +54,7 @@ def _calcular_credito_usado(parceiro: Parceiro) -> Decimal:
         ).aggregate(total=Sum("total_congelado"))["total"]
         or Decimal("0.00")
     )
-    total = Decimal(str(soma)).quantize(Decimal("0.01"))
+    total = _to_decimal(soma)
 
     if atual != total and hasattr(parceiro, "credito_usado"):
         Parceiro.objects.filter(pk=parceiro.pk).update(credito_usado=total)
@@ -46,9 +63,7 @@ def _calcular_credito_usado(parceiro: Parceiro) -> Decimal:
 
 
 def _serializar_parceiro(parceiro: Parceiro) -> dict:
-    limite = Decimal(str(getattr(parceiro, "limite_credito", "0.00") or "0.00")).quantize(
-        Decimal("0.01")
-    )
+    limite = _to_decimal(getattr(parceiro, "limite_credito", Decimal("0.00")))
     usado = _calcular_credito_usado(parceiro)
     disponivel = max(Decimal("0.00"), limite - usado) if limite > 0 else Decimal("0.00")
 
@@ -56,6 +71,7 @@ def _serializar_parceiro(parceiro: Parceiro) -> dict:
         "id": parceiro.id,
         "razao_social": parceiro.razao_social,
         "nome_fantasia": parceiro.nome_fantasia,
+        "nome": parceiro.nome_fantasia or parceiro.razao_social,
         "cnpj": parceiro.cnpj,
         "endereco": parceiro.endereco,
         "cidade": parceiro.cidade,
@@ -67,6 +83,7 @@ def _serializar_parceiro(parceiro: Parceiro) -> dict:
         "telefone_responsavel": parceiro.telefone_responsavel,
         "email": parceiro.email,
         "login": parceiro.login,
+        "ativo": bool(getattr(parceiro, "ativo", True)),
         "limite_credito": str(limite),
         "credito_usado": str(usado),
         "credito_disponivel": str(disponivel),
@@ -78,6 +95,50 @@ def _campo_senha_parceiro(parceiro: Parceiro) -> str | None:
         if hasattr(parceiro, nome):
             return nome
     return None
+
+
+def _eh_chave_admin(request, client: ApiClientKey) -> bool:
+    user = getattr(request, "user", None)
+    if user is not None and getattr(user, "is_authenticated", False):
+        if getattr(user, "is_superuser", False) or getattr(user, "is_staff", False):
+            return True
+        perfil = getattr(user, "perfil_fabrica", None)
+        if perfil is not None and getattr(perfil, "is_gerente", False):
+            return True
+    if getattr(client, "parceiro_id", None) is None:
+        if getattr(client, "escopo", None) == ApiClientKey.ESCOPO_ADMIN:
+            return True
+        if (
+            getattr(client, "escopo", None) == ApiClientKey.ESCOPO_FABRICA
+            and getattr(client, "papel", "") == ApiClientKey.PAPEL_GERENTE
+        ):
+            return True
+        for attr in ("is_admin", "is_staff", "admin", "global_access"):
+            if bool(getattr(client, attr, False)):
+                return True
+    return False
+
+
+def _resolver_papel_fabrica_login(request, client: ApiClientKey, user) -> str:
+    perfil = getattr(user, "perfil_fabrica", None)
+    if perfil is not None and getattr(perfil, "ativo", False):
+        return perfil.papel
+
+    if getattr(user, "is_superuser", False):
+        return UsuarioFabrica.PAPEL_GERENTE
+
+    if getattr(client, "escopo", None) == ApiClientKey.ESCOPO_FABRICA:
+        papel_key = (getattr(client, "papel", "") or "").strip().lower()
+        if papel_key in (UsuarioFabrica.PAPEL_CONFERENTE, UsuarioFabrica.PAPEL_GERENTE):
+            return papel_key
+
+    if getattr(client, "escopo", None) == ApiClientKey.ESCOPO_ADMIN:
+        return UsuarioFabrica.PAPEL_GERENTE
+
+    if getattr(user, "is_staff", False):
+        return UsuarioFabrica.PAPEL_GERENTE
+
+    return UsuarioFabrica.PAPEL_CONFERENTE
 
 
 @csrf_exempt
@@ -106,6 +167,55 @@ def login_view(request):
             status=400,
         )
 
+    escopo_key = getattr(client, "escopo", ApiClientKey.ESCOPO_PARCEIRO)
+
+    # Fluxo da fábrica (conferente / gerente): nunca altera o fluxo restrito do parceiro
+    if escopo_key in (ApiClientKey.ESCOPO_FABRICA, ApiClientKey.ESCOPO_ADMIN) and client.parceiro_id is None:
+        user = authenticate(request, username=usuario, password=senha)
+        if user is None or not user.is_active:
+            return JsonResponse({"message": "Credenciais inválidas."}, status=401)
+
+        perfil = getattr(user, "perfil_fabrica", None)
+        if perfil is not None and not perfil.ativo:
+            return JsonResponse({"message": "Usuário da fábrica inativo."}, status=403)
+
+        if perfil is None and not (user.is_staff or user.is_superuser):
+            return JsonResponse(
+                {"message": "Usuário sem perfil de fábrica habilitado."},
+                status=403,
+            )
+
+        papel = _resolver_papel_fabrica_login(request, client, user)
+        papel_key = (getattr(client, "papel", "") or "").strip().lower()
+        if (
+            escopo_key == ApiClientKey.ESCOPO_FABRICA
+            and papel_key in (UsuarioFabrica.PAPEL_CONFERENTE, UsuarioFabrica.PAPEL_GERENTE)
+            and papel != papel_key
+        ):
+            return JsonResponse(
+                {"message": "Perfil do usuário não corresponde ao papel da API Key."},
+                status=403,
+            )
+
+        token = f"ds_fab_{client.id}_{secrets.token_urlsafe(24)}"
+        return JsonResponse(
+            {
+                "message": "Login realizado com sucesso!",
+                "token": token,
+                "cliente": client.nome_cliente,
+                "perfil": "fabrica",
+                "papel": papel,
+                "usuario": {
+                    "id": user.id,
+                    "username": user.get_username(),
+                    "nome": user.get_full_name() or user.get_username(),
+                    "papel": papel,
+                },
+            },
+            status=200,
+        )
+
+    # Fluxo padrão de parceiro (inalterado)
     parceiro = Parceiro.objects.filter(
         Q(login__iexact=usuario) | Q(email__iexact=usuario)
     ).first()
@@ -115,7 +225,6 @@ def login_view(request):
     if not parceiro.verificar_senha(senha):
         return JsonResponse({"message": "Credenciais inválidas."}, status=401)
 
-    # Garante que a API Key pertence ao parceiro autenticado (quando vinculada)
     if client.parceiro_id is not None and client.parceiro_id != parceiro.id:
         return JsonResponse(
             {"message": "Esta API Key não pertence ao parceiro informado."},
@@ -128,6 +237,7 @@ def login_view(request):
             "message": "Login realizado com sucesso!",
             "token": token,
             "cliente": client.nome_cliente,
+            "perfil": "parceiro",
             "parceiro": _serializar_parceiro(parceiro),
         },
         status=200,
@@ -171,6 +281,158 @@ def parceiro_detail_view(request):
         },
         status=200,
     )
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def parceiros_collection_view(request):
+    header_key = request.headers.get("X-API-KEY")
+    ok, msg, client = validar_api_key(header_key)
+    if not ok or client is None:
+        return JsonResponse({"message": msg}, status=401)
+
+    if request.method == "GET":
+        if client.parceiro_id is not None:
+            qs = Parceiro.objects.filter(pk=client.parceiro_id)
+        elif not _eh_chave_admin(request, client):
+            return JsonResponse(
+                {"message": "Acesso restrito a administradores."},
+                status=403,
+            )
+        else:
+            qs = Parceiro.objects.order_by("id")
+
+        resultados = [_serializar_parceiro(p) for p in qs]
+        return JsonResponse(
+            {"resultados": resultados, "total": len(resultados)},
+            status=200,
+        )
+
+    if client.parceiro_id is not None or not _eh_chave_admin(request, client):
+        return JsonResponse(
+            {"message": "Apenas administradores podem criar parceiros."},
+            status=403,
+        )
+
+    try:
+        body = json.loads(request.body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return JsonResponse({"message": "JSON inválido."}, status=400)
+
+    nome = (body.get("nome_fantasia") or body.get("nome") or body.get("razao_social") or "").strip()
+    if not nome:
+        return JsonResponse({"message": "Informe nome_fantasia ou razao_social."}, status=400)
+
+    fields = {f.name for f in Parceiro._meta.fields}
+    dados = {}
+    mapa = {
+        "razao_social": (body.get("razao_social") or nome).strip(),
+        "nome_fantasia": nome,
+        "cnpj": (body.get("cnpj") or "").strip(),
+        "endereco": (body.get("endereco") or "").strip(),
+        "cidade": (body.get("cidade") or "").strip(),
+        "cep": (body.get("cep") or "").strip(),
+        "estado": (body.get("estado") or "").strip().upper(),
+        "telefone": (body.get("telefone") or "").strip(),
+        "whatsapp": (body.get("whatsapp") or "").strip(),
+        "responsavel": (body.get("responsavel") or "").strip(),
+        "telefone_responsavel": (body.get("telefone_responsavel") or "").strip(),
+        "email": (body.get("email") or "").strip(),
+        "login": (body.get("login") or "").strip(),
+        "limite_credito": _to_decimal(body.get("limite_credito", "0.00")),
+        "ativo": bool(body.get("ativo", True)),
+    }
+    for k, v in mapa.items():
+        if k in fields:
+            dados[k] = v
+
+    parceiro = Parceiro(**dados)
+    senha_inicial = (body.get("senha") or "").strip()
+    if senha_inicial and hasattr(parceiro, "set_senha"):
+        parceiro.set_senha(senha_inicial)
+
+    try:
+        parceiro.save()
+    except IntegrityError as exc:
+        return JsonResponse({"message": f"Conflito ao criar parceiro: {exc}"}, status=409)
+
+    return JsonResponse(_serializar_parceiro(parceiro), status=201)
+
+
+@csrf_exempt
+@require_http_methods(["GET", "PATCH", "PUT"])
+def parceiro_item_view(request, parceiro_id: int):
+    header_key = request.headers.get("X-API-KEY")
+    ok, msg, client = validar_api_key(header_key)
+    if not ok or client is None:
+        return JsonResponse({"message": msg}, status=401)
+
+    parceiro = Parceiro.objects.filter(pk=parceiro_id).first()
+    if parceiro is None:
+        return JsonResponse({"message": "Parceiro não encontrado."}, status=404)
+
+    if client.parceiro_id is not None and client.parceiro_id != parceiro.id:
+        return JsonResponse(
+            {"message": "Esta API Key não pertence ao parceiro solicitado."},
+            status=403,
+        )
+
+    if request.method == "GET":
+        return JsonResponse(_serializar_parceiro(parceiro), status=200)
+
+    if client.parceiro_id is None and not _eh_chave_admin(request, client):
+        return JsonResponse(
+            {"message": "Acesso restrito a administradores."},
+            status=403,
+        )
+
+    try:
+        body = json.loads(request.body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return JsonResponse({"message": "JSON inválido."}, status=400)
+
+    fields = {f.name for f in Parceiro._meta.fields}
+    update_fields = []
+
+    for campo in (
+        "razao_social",
+        "nome_fantasia",
+        "cnpj",
+        "endereco",
+        "cidade",
+        "cep",
+        "estado",
+        "telefone",
+        "whatsapp",
+        "responsavel",
+        "telefone_responsavel",
+        "email",
+        "login",
+    ):
+        if campo in body and campo in fields:
+            val = (body.get(campo) or "").strip()
+            if campo == "estado":
+                val = val.upper()
+            setattr(parceiro, campo, val)
+            update_fields.append(campo)
+
+    if "limite_credito" in body and "limite_credito" in fields:
+        parceiro.limite_credito = _to_decimal(body.get("limite_credito"))
+        update_fields.append("limite_credito")
+
+    if "ativo" in body and "ativo" in fields:
+        parceiro.ativo = bool(body.get("ativo"))
+        update_fields.append("ativo")
+
+    try:
+        if update_fields:
+            parceiro.save(update_fields=update_fields)
+        else:
+            parceiro.save()
+    except IntegrityError as exc:
+        return JsonResponse({"message": f"Conflito ao atualizar parceiro: {exc}"}, status=409)
+
+    return JsonResponse(_serializar_parceiro(parceiro), status=200)
 
 
 @csrf_exempt

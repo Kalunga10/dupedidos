@@ -8,9 +8,12 @@ from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from contas.models import ApiClientKey
 from pedidos.authentication import ApiKeyAuthentication
 from .models import AcertoEstoque, ItemAcertoEstoque, proximo_periodo
 from .services import obter_ou_criar_acerto, periodo_atual
+
+_PERIODO_RE = re.compile(r"^(0[1-9]|1[0-2])/\d{4}$")
 
 
 def _somente_digitos(valor: str) -> str:
@@ -40,9 +43,21 @@ def _periodo_anterior(periodo: str) -> str | None:
     return f"{mes - 1:02d}/{ano:04d}"
 
 
+def _resolver_periodo(raw_periodo: str | None) -> str | None:
+    periodo = (raw_periodo or "").strip()
+    if not periodo:
+        return periodo_atual()
+    if not _PERIODO_RE.match(periodo):
+        return None
+    return periodo
+
+
 class ParceiroOuUsuarioAutenticado(BasePermission):
     def has_permission(self, request, view):
         if getattr(request, "parceiro", None) is not None:
+            return True
+        client_key = getattr(request, "api_client_key", None)
+        if client_key is not None and getattr(client_key, "ativo", False):
             return True
         user = getattr(request, "user", None)
         return bool(user is not None and getattr(user, "is_authenticated", False))
@@ -51,6 +66,24 @@ class ParceiroOuUsuarioAutenticado(BasePermission):
 class _BaseEstoqueAPIView(APIView):
     authentication_classes = [ApiKeyAuthentication]
     permission_classes = [ParceiroOuUsuarioAutenticado]
+
+    def _is_admin(self, request) -> bool:
+        client_key = getattr(request, "api_client_key", None)
+        if client_key is not None and (
+            getattr(client_key, "is_admin", False)
+            or (
+                getattr(client_key, "escopo", None) == ApiClientKey.ESCOPO_ADMIN
+                and getattr(client_key, "parceiro_id", None) is None
+            )
+        ):
+            return True
+
+        user = getattr(request, "user", None)
+        return bool(
+            user is not None
+            and getattr(user, "is_authenticated", False)
+            and (getattr(user, "is_staff", False) or getattr(user, "is_superuser", False))
+        )
 
     def _cnpj_parceiro(self, request) -> str:
         parceiro = getattr(request, "parceiro", None)
@@ -68,8 +101,12 @@ class _BaseEstoqueAPIView(APIView):
             if len(cnpj) == 14:
                 return cnpj
 
-        cnpj_param = _somente_digitos(request.query_params.get("cnpj") or "")
-        if len(cnpj_param) == 14 and getattr(user, "is_staff", False):
+        cnpj_param = _somente_digitos(
+            request.query_params.get("cnpj")
+            or (request.data.get("cnpj") if isinstance(request.data, dict) else "")
+            or ""
+        )
+        if len(cnpj_param) == 14 and self._is_admin(request):
             return cnpj_param
 
         raise PermissionDenied("Parceiro sem CNPJ válido associado à sessão.")
@@ -79,7 +116,13 @@ class AcertoDetalheView(_BaseEstoqueAPIView):
     @transaction.atomic
     def get(self, request):
         cnpj = self._cnpj_parceiro(request)
-        periodo = (request.query_params.get("periodo") or periodo_atual()).strip()
+        periodo = _resolver_periodo(request.query_params.get("periodo"))
+        if periodo is None:
+            return Response(
+                {"detail": "Período inválido. Use MM/YYYY."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         acerto = obter_ou_criar_acerto(cnpj, periodo)
 
         # Fallback: se o período atual está aberto e vazio, tenta virar o saldo do mês anterior fechado
@@ -131,7 +174,15 @@ class AcertoContagemView(_BaseEstoqueAPIView):
     @transaction.atomic
     def post(self, request):
         cnpj = self._cnpj_parceiro(request)
-        periodo = (request.data.get("periodo") or periodo_atual()).strip()
+        periodo = _resolver_periodo(
+            request.data.get("periodo") if isinstance(request.data, dict) else None
+        )
+        if periodo is None:
+            return Response(
+                {"detail": "Período inválido. Use MM/YYYY."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         codigo = (request.data.get("codigo") or "").strip().upper()
         contado = _to_int_seguro(request.data.get("contado", 0), padrao=0)
 
@@ -171,7 +222,15 @@ class AcertoFecharView(_BaseEstoqueAPIView):
     @transaction.atomic
     def post(self, request):
         cnpj = self._cnpj_parceiro(request)
-        periodo = (request.data.get("periodo") or periodo_atual()).strip()
+        periodo = _resolver_periodo(
+            request.data.get("periodo") if isinstance(request.data, dict) else None
+        )
+        if periodo is None:
+            return Response(
+                {"detail": "Período inválido. Use MM/YYYY."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         acerto = (
             AcertoEstoque.objects.select_for_update()
             .filter(parceiro_cnpj=cnpj, periodo=periodo)
@@ -213,7 +272,12 @@ class AcertoFecharView(_BaseEstoqueAPIView):
         acerto.status = AcertoEstoque.STATUS_FECHADO
         acerto.total_acerto = total.quantize(Decimal("0.01"))
         acerto.fechado_em = timezone.now()
-        acerto.save(update_fields=["status", "total_acerto", "fechado_em", "atualizado_em"])
+
+        update_fields = ["status", "total_acerto", "fechado_em"]
+        if any(f.name == "atualizado_em" for f in AcertoEstoque._meta.fields):
+            acerto.atualizado_em = timezone.now()
+            update_fields.append("atualizado_em")
+        acerto.save(update_fields=update_fields)
 
         acerto_prox = None
         prox_periodo = ""

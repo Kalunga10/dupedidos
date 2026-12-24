@@ -456,8 +456,19 @@ class InformarVendaDialog(QDialog):
 
     def _validar_e_aceitar(self):
         if self.valor_spin.value() <= 0:
-            QMessageBox.warning(self, "Valor inválido", "Informe um valor de venda maior que zero.")
-            return
+            data_str = self.date_edit.date().toString("dd/MM/yyyy")
+            eh_hoje = self.date_edit.date() == QDate.currentDate()
+            alvo = "hoje" if eh_hoje else data_str
+            resposta = QMessageBox.question(
+                self,
+                "Venda zerada",
+                f"Poxa hoje não vendeu nada, deseja gravar valor 0 (zero) para {alvo}?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if resposta != QMessageBox.Yes:
+                return
+            self.qtd_spin.setValue(0)
         self.accept()
 
     def obter_dados(self) -> dict:
@@ -535,7 +546,7 @@ class VendasInformativoPage(QFrame):
         grid.setSpacing(12)
         self.kpi_limite = self._criar_kpi("LIMITE DE CRÉDITO", "R$ 0,00")
         self.kpi_usado = self._criar_kpi("CRÉDITO COMPROMETIDO", "R$ 0,00")
-        self.kpi_disponivel = self._criar_kpi("DISPONÍVEL PARA USO", "R$ 0,00")
+        self.kpi_disponivel = self._criar_kpi("DISPONÍVEL PARA VENDA", "R$ 0,00")
         self.kpi_utilizacao = self._criar_kpi("OCUPAÇÃO DO LIMITE", "0%")
         for idx, (card, _) in enumerate([self.kpi_limite, self.kpi_usado, self.kpi_disponivel, self.kpi_utilizacao]):
             grid.addWidget(card, 0, idx)

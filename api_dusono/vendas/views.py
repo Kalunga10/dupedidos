@@ -86,23 +86,27 @@ class VendasDiariasView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if valor_obj <= 0:
+        if valor_obj < 0:
             return Response(
-                {"detail": "Valor deve ser maior que zero."},
+                {"detail": "Valor não pode ser negativo."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        quantidade_obj = int(request.data.get("quantidade", 1) or 0)
+        if VendaDiaria.objects.filter(parceiro=parceiro, data=data_obj).exists():
+            return Response(
+                {"detail": "Já existe uma venda diária registrada para esta data."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        quantidade_obj = int(request.data.get("quantidade", 1 if valor_obj > 0 else 0) or 0)
         observacao_obj = str(request.data.get("observacao", "") or "").strip()
 
-        venda, _ = VendaDiaria.objects.update_or_create(
+        venda = VendaDiaria.objects.create(
             parceiro=parceiro,
             data=data_obj,
-            defaults={
-                "valor": valor_obj,
-                "quantidade": quantidade_obj,
-                "observacao": observacao_obj,
-            },
+            valor=valor_obj,
+            quantidade=quantidade_obj,
+            observacao=observacao_obj,
         )
 
         serializer = VendaDiariaSerializer(venda)

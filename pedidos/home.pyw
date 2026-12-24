@@ -457,14 +457,14 @@ class LoginWindow(QWidget):
         self.settings = QSettings("DuSono", "SistemaLogin")
         self.api_key = self.settings.value("api_key", "")
         self.initial_email = initial_email
-        self.initial_profile = initial_profile if initial_profile in ("logista", "fabrica") else "logista"
+        self.initial_profile = initial_profile if initial_profile in ("logista", "fábrica") else "logista"
         self.worker = None
         self.main_window = None
         self._login_succeeded = False
         self._logo_source = QPixmap()
 
         self.setWindowTitle("Du'sono - Acesso ao Sistema de Pedidos")
-        self.setFixedSize(440, 640)
+        self.setFixedSize(500, 640)
 
         self.setWindowFlags(
             Qt.Window | Qt.CustomizeWindowHint | Qt.WindowTitleHint |
@@ -643,7 +643,7 @@ class LoginWindow(QWidget):
         self.radio_logista.setObjectName("radioProfile")
         self.radio_logista.setCursor(QCursor(Qt.PointingHandCursor))
 
-        self.radio_fabrica = QRadioButton("Fabrica")
+        self.radio_fabrica = QRadioButton("Fábrica")
         self.radio_fabrica.setObjectName("radioProfile")
         self.radio_fabrica.setCursor(QCursor(Qt.PointingHandCursor))
 
@@ -651,7 +651,7 @@ class LoginWindow(QWidget):
         self.profile_group.addButton(self.radio_logista)
         self.profile_group.addButton(self.radio_fabrica)
 
-        if self.initial_profile == "fabrica":
+        if self.initial_profile == "Fábrica":
             self.radio_fabrica.setChecked(True)
         else:
             self.radio_logista.setChecked(True)

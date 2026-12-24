@@ -1,0 +1,19 @@
+.actions select,
+form#changelist-form select[name="action"] {
+    background-color: #ffffff;
+    color: #1e293b;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+}
+
+.actions select option,
+form#changelist-form select[name="action"] option {
+    background-color: #ffffff;
+    color: #1e293b;
+}
+
+.actions,
+.changelist-actions,
+[class*="action"] {
+    overflow: visible;
+}

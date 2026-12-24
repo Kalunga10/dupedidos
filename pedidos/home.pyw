@@ -2,6 +2,7 @@ import importlib.util
 import inspect
 import os
 import sys
+import warnings
 import webbrowser
 from pathlib import Path
 import requests
@@ -16,7 +17,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QWidget, QDialog, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QMessageBox, QGraphicsDropShadowEffect,
-    QFrame
+    QFrame, QRadioButton, QButtonGroup
 )
 
 # --- CONFIGURAÇÕES DA MARCA, LOGO E API ---
@@ -114,7 +115,13 @@ def _load_main_window_class():
     if spec is None or spec.loader is None:
         return None, path
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            category=RuntimeWarning,
+            message=r".*Failed to disconnect.*",
+        )
+        spec.loader.exec_module(module)
     cls = getattr(module, "MainWindow", None)
     return cls, path
 
@@ -445,18 +452,19 @@ class ApiKeyDialog(QDialog):
 
 # --- TELA PRINCIPAL DE LOGIN ---
 class LoginWindow(QWidget):
-    def __init__(self, initial_email: str = DEFAULT_LOGIN_EMAIL):
+    def __init__(self, initial_email: str = DEFAULT_LOGIN_EMAIL, initial_profile: str = "logista"):
         super().__init__()
         self.settings = QSettings("DuSono", "SistemaLogin")
         self.api_key = self.settings.value("api_key", "")
         self.initial_email = initial_email
+        self.initial_profile = initial_profile if initial_profile in ("logista", "fabrica") else "logista"
         self.worker = None
         self.main_window = None
         self._login_succeeded = False
         self._logo_source = QPixmap()
 
         self.setWindowTitle("Du'sono - Acesso ao Sistema de Pedidos")
-        self.setFixedSize(440, 600)
+        self.setFixedSize(440, 640)
 
         self.setWindowFlags(
             Qt.Window | Qt.CustomizeWindowHint | Qt.WindowTitleHint |
@@ -507,6 +515,28 @@ class LoginWindow(QWidget):
                 color: {COLOR_TEXT};
                 font-size: 12px;
                 font-weight: bold;
+            }}
+            QFrame#profileBox {{
+                background-color: #F8FAFC;
+                border: 1.5px solid {COLOR_BORDER};
+                border-radius: 8px;
+            }}
+            QRadioButton#radioProfile {{
+                color: {COLOR_TEXT};
+                font-size: 13px;
+                font-weight: 600;
+                spacing: 6px;
+            }}
+            QRadioButton#radioProfile::indicator {{
+                width: 15px;
+                height: 15px;
+                border-radius: 8px;
+                border: 1.5px solid {COLOR_BORDER};
+                background-color: {COLOR_WHITE};
+            }}
+            QRadioButton#radioProfile::indicator:checked {{
+                border: 4px solid {COLOR_PRIMARY};
+                background-color: {COLOR_WHITE};
             }}
             QLineEdit {{
                 background-color: #F8FAFC;
@@ -603,6 +633,37 @@ class LoginWindow(QWidget):
         lbl_subtitle.setObjectName("subtitle")
         lbl_subtitle.setAlignment(Qt.AlignCenter)
 
+        profile_box = QFrame()
+        profile_box.setObjectName("profileBox")
+        profile_layout = QHBoxLayout(profile_box)
+        profile_layout.setContentsMargins(14, 8, 14, 8)
+        profile_layout.setSpacing(24)
+
+        self.radio_logista = QRadioButton("Logista")
+        self.radio_logista.setObjectName("radioProfile")
+        self.radio_logista.setCursor(QCursor(Qt.PointingHandCursor))
+
+        self.radio_fabrica = QRadioButton("Fabrica")
+        self.radio_fabrica.setObjectName("radioProfile")
+        self.radio_fabrica.setCursor(QCursor(Qt.PointingHandCursor))
+
+        self.profile_group = QButtonGroup(self)
+        self.profile_group.addButton(self.radio_logista)
+        self.profile_group.addButton(self.radio_fabrica)
+
+        if self.initial_profile == "fabrica":
+            self.radio_fabrica.setChecked(True)
+        else:
+            self.radio_logista.setChecked(True)
+
+        self.radio_logista.toggled.connect(self._on_profile_changed)
+        self.radio_fabrica.toggled.connect(self._on_profile_changed)
+
+        profile_layout.addStretch()
+        profile_layout.addWidget(self.radio_logista)
+        profile_layout.addWidget(self.radio_fabrica)
+        profile_layout.addStretch()
+
         key_row = QHBoxLayout()
         self.lbl_key_status = QLabel()
         self.lbl_key_status.setObjectName("statusLabel")
@@ -659,7 +720,8 @@ class LoginWindow(QWidget):
 
         card_layout.addLayout(logo_container)
         card_layout.addWidget(lbl_subtitle)
-        card_layout.addSpacing(8)
+        card_layout.addWidget(profile_box)
+        card_layout.addSpacing(4)
         card_layout.addLayout(key_row)
         card_layout.addSpacing(6)
         card_layout.addWidget(lbl_user)
@@ -673,6 +735,12 @@ class LoginWindow(QWidget):
         card_layout.addStretch()
 
         outer_layout.addWidget(card)
+
+    def _current_profile(self) -> str:
+        return "fabrica" if self.radio_fabrica.isChecked() else "logista"
+
+    def _on_profile_changed(self):
+        self.lbl_feedback.setText("")
 
     def _update_key_status(self):
         if self.api_key:
@@ -703,6 +771,15 @@ class LoginWindow(QWidget):
             webbrowser.open(RESET_PASSWORD_URL)
 
     def handle_login(self):
+        if self._current_profile() == "fabrica":
+            self.lbl_feedback.setText("Acesso para Fábrica ainda não configurado.")
+            QMessageBox.information(
+                self,
+                "Acesso Fábrica",
+                "O login da Fábrica ainda será definido. Por enquanto, utilize Logista."
+            )
+            return
+
         if not self.api_key:
             self.open_key_dialog()
             if not self.api_key:
@@ -782,7 +859,7 @@ class LoginWindow(QWidget):
 
     def _on_logout(self, email: str, main_window=None):
         app = QApplication.instance()
-        login_window = LoginWindow(initial_email=email)
+        login_window = LoginWindow(initial_email=email, initial_profile=self._current_profile())
         login_window.setAttribute(Qt.WA_DeleteOnClose, True)
 
         if app is not None:

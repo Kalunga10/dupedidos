@@ -7,11 +7,13 @@ import sys
 from pathlib import Path
 from urllib.parse import urljoin
 import requests
-from PySide6.QtCore import Qt, Signal, QTimer, QDateTime, QLocale, QPointF, QRectF
+from PySide6.QtCore import Qt, Signal, QTimer, QDateTime, QDate, QLocale, QPointF, QRectF
 from PySide6.QtGui import QPixmap, QAction, QPainter, QFont, QColor, QPen, QPainterPath, QCursor, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-    QLabel, QFrame, QStackedWidget, QMessageBox
+    QLabel, QFrame, QStackedWidget, QMessageBox, QPushButton, QScrollArea,
+    QDialog, QDateEdit, QDoubleSpinBox, QSpinBox, QLineEdit, QComboBox,
+    QTableWidget, QTableWidgetItem, QHeaderView, QFormLayout
 )
 
 # --- CONFIGURAÇÕES DA MARCA ---
@@ -26,6 +28,7 @@ COLOR_BORDER = "#CBD5E1"
 
 API_BASE_URL = os.getenv("DUSONO_API_BASE_URL", "http://127.0.0.1:8000")
 API_PARCEIRO_ENDPOINT = os.getenv("DUSONO_API_PARCEIRO_ENDPOINT", "/api/v1/parceiro")
+API_VENDAS_ENDPOINT = os.getenv("DUSONO_API_VENDAS_ENDPOINT", "/api/v1/vendas-diarias")
 
 LOGO_CANDIDATES = [
     "../img/logo_dusono.png",
@@ -76,6 +79,22 @@ PARCEIRO_PADRAO = {
     "limite_credito": 0.00,
     "credito_usado": 0.00,
 }
+
+MESES_PT = [
+    (0, "Todos os meses"),
+    (1, "Janeiro"),
+    (2, "Fevereiro"),
+    (3, "Março"),
+    (4, "Abril"),
+    (5, "Maio"),
+    (6, "Junho"),
+    (7, "Julho"),
+    (8, "Agosto"),
+    (9, "Setembro"),
+    (10, "Outubro"),
+    (11, "Novembro"),
+    (12, "Dezembro"),
+]
 
 
 def _to_float(valor, padrao: float = 0.0) -> float:
@@ -159,6 +178,63 @@ def resolve_first_existing(candidates: list[str]) -> Path:
             if candidate.exists():
                 return candidate
     return (base_dir / candidates[0]).resolve()
+
+
+def _caminho_historico_vendas() -> Path:
+    base_dir = Path(__file__).resolve().parent
+    data_dir = base_dir.parent / "dados"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    return data_dir / "vendas_diarias.json"
+
+
+def _carregar_vendas_locais() -> list[dict]:
+    caminho = _caminho_historico_vendas()
+    if not caminho.exists():
+        return []
+    try:
+        dados = json.loads(caminho.read_text(encoding="utf-8"))
+        return dados if isinstance(dados, list) else []
+    except Exception:
+        return []
+
+
+def _salvar_vendas_locais(registros: list[dict]) -> None:
+    caminho = _caminho_historico_vendas()
+    caminho.write_text(json.dumps(registros, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _normalizar_registro_venda(item: dict) -> dict:
+    data_raw = str(item.get("data") or "").strip()
+    dt = QDate.fromString(data_raw, "yyyy-MM-dd")
+    if not dt.isValid():
+        dt = QDate.fromString(data_raw, "dd/MM/yyyy")
+    data_iso = dt.toString("yyyy-MM-dd") if dt.isValid() else data_raw
+    data_fmt = item.get("data_formatada") or (dt.toString("dd/MM/yyyy") if dt.isValid() else data_raw)
+    mes = int(item.get("mes") or (dt.month() if dt.isValid() else 0) or 0)
+    ano = int(item.get("ano") or (dt.year() if dt.isValid() else 0) or 0)
+    parceiro_id = item.get("parceiro_id")
+    if parceiro_id is None and isinstance(item.get("parceiro"), dict):
+        parceiro_id = item["parceiro"].get("id")
+    elif parceiro_id is None and isinstance(item.get("parceiro"), int):
+        parceiro_id = item.get("parceiro")
+
+    return {
+        "id": item.get("id"),
+        "parceiro_id": parceiro_id,
+        "loja": str(item.get("loja") or ""),
+        "data": data_iso,
+        "data_formatada": data_fmt,
+        "mes": mes,
+        "ano": ano,
+        "valor": round(_to_float(item.get("valor"), 0.0), 2),
+        "quantidade": int(item.get("quantidade") or 0),
+        "observacao": str(item.get("observacao") or "").strip(),
+    }
+
+
+def _chave_venda_diaria(item: dict) -> tuple:
+    norm = _normalizar_registro_venda(item)
+    return (norm["parceiro_id"], norm["data"])
 
 
 def _load_module_widget(file_path: Path, module_name: str, class_names: tuple[str, ...]):
@@ -332,6 +408,588 @@ class HomeBannerPage(QFrame):
         painter.end()
 
 
+class InformarVendaDialog(QDialog):
+    """Modal para informar vendas diárias."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Informar vendas diárias")
+        self.setMinimumWidth(400)
+        self._build_ui()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(14)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.date_edit = QDateEdit(QDate.currentDate())
+        self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat("dd/MM/yyyy")
+
+        self.valor_spin = QDoubleSpinBox()
+        self.valor_spin.setRange(0.0, 99999999.99)
+        self.valor_spin.setDecimals(2)
+        self.valor_spin.setPrefix("R$ ")
+        self.valor_spin.setGroupSeparatorShown(True)
+
+        self.qtd_spin = QSpinBox()
+        self.qtd_spin.setRange(0, 999999)
+        self.qtd_spin.setValue(1)
+
+        self.obs_input = QLineEdit()
+        self.obs_input.setPlaceholderText("Ex.: fechamento caixa, venda à vista...")
+
+        form.addRow("Data:", self.date_edit)
+        form.addRow("Valor total:", self.valor_spin)
+        form.addRow("Qtd. vendas:", self.qtd_spin)
+        form.addRow("Observação:", self.obs_input)
+        layout.addLayout(form)
+
+        botoes = QHBoxLayout()
+        botoes.addStretch()
+
+        btn_cancelar = QPushButton("Cancelar")
+        btn_cancelar.clicked.connect(self.reject)
+
+        btn_salvar = QPushButton("Salvar venda")
+        btn_salvar.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {COLOR_PRIMARY};
+                color: {COLOR_WHITE};
+                border: none;
+                border-radius: 8px;
+                padding: 8px 16px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{ background-color: {COLOR_PRIMARY_HOVER}; }}
+        """)
+        btn_salvar.clicked.connect(self._validar_e_aceitar)
+
+        botoes.addWidget(btn_cancelar)
+        botoes.addWidget(btn_salvar)
+        layout.addLayout(botoes)
+
+    def _validar_e_aceitar(self):
+        if self.valor_spin.value() <= 0:
+            QMessageBox.warning(self, "Valor inválido", "Informe um valor de venda maior que zero.")
+            return
+        self.accept()
+
+    def obter_dados(self) -> dict:
+        data = self.date_edit.date()
+        return {
+            "data": data.toString("yyyy-MM-dd"),
+            "data_formatada": data.toString("dd/MM/yyyy"),
+            "mes": data.month(),
+            "ano": data.year(),
+            "valor": round(float(self.valor_spin.value()), 2),
+            "quantidade": int(self.qtd_spin.value()),
+            "observacao": self.obs_input.text().strip(),
+        }
+
+
+class VendasInformativoPage(QFrame):
+    """Página interna para Vendas > Informativo."""
+
+    atualizar_solicitado = Signal()
+    abrir_novo_pedido_solicitado = Signal()
+    abrir_acompanhar_solicitado = Signal()
+    venda_diaria_registrada = Signal(dict)
+
+    def __init__(self, api_context_getter=None, parent=None):
+        super().__init__(parent)
+        self.setObjectName("card")
+        self._api_context_getter = api_context_getter
+        self._parceiro_atual = dict(PARCEIRO_PADRAO)
+        self._registros: list[dict] = []
+        self._build_ui()
+        self.carregar_historico()
+
+    def _build_ui(self):
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("background: transparent;")
+
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(16)
+
+        header = QHBoxLayout()
+        tit_box = QVBoxLayout()
+        lbl_titulo = QLabel("Vendas — Informativo")
+        lbl_titulo.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 20px; font-weight: 700;")
+        lbl_sub = QLabel("Resumo operacional da loja, lançamento diário e histórico filtrado por mês/ano.")
+        lbl_sub.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 13px;")
+        tit_box.addWidget(lbl_titulo)
+        tit_box.addWidget(lbl_sub)
+        header.addLayout(tit_box)
+        header.addStretch()
+
+        btn_atualizar = QPushButton("Atualizar")
+        btn_atualizar.setCursor(QCursor(Qt.PointingHandCursor))
+        btn_atualizar.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {COLOR_WHITE};
+                color: {COLOR_PRIMARY};
+                border: 1px solid {COLOR_BORDER};
+                border-radius: 8px;
+                padding: 8px 14px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{ background-color: {COLOR_PRIMARY_LIGHT}; }}
+        """)
+        btn_atualizar.clicked.connect(self._on_atualizar)
+        header.addWidget(btn_atualizar)
+        layout.addLayout(header)
+
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        self.kpi_limite = self._criar_kpi("LIMITE DE CRÉDITO", "R$ 0,00")
+        self.kpi_usado = self._criar_kpi("CRÉDITO COMPROMETIDO", "R$ 0,00")
+        self.kpi_disponivel = self._criar_kpi("DISPONÍVEL PARA VENDA", "R$ 0,00")
+        self.kpi_utilizacao = self._criar_kpi("OCUPAÇÃO DO LIMITE", "0%")
+        for idx, (card, _) in enumerate([self.kpi_limite, self.kpi_usado, self.kpi_disponivel, self.kpi_utilizacao]):
+            grid.addWidget(card, 0, idx)
+        layout.addLayout(grid)
+
+        acoes = QHBoxLayout()
+        acoes.setSpacing(10)
+
+        btn_informar_venda = QPushButton("Informar vendas diárias")
+        btn_informar_venda.setCursor(QCursor(Qt.PointingHandCursor))
+        btn_informar_venda.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {COLOR_PRIMARY};
+                color: {COLOR_WHITE};
+                border: none;
+                border-radius: 8px;
+                padding: 10px 16px;
+                font-size: 13px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{ background-color: {COLOR_PRIMARY_HOVER}; }}
+        """)
+        btn_informar_venda.clicked.connect(self._abrir_dialog_venda_diaria)
+
+        btn_historico = QPushButton("Consultar histórico de vendas")
+        btn_historico.setCursor(QCursor(Qt.PointingHandCursor))
+        btn_historico.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {COLOR_PRIMARY_LIGHT};
+                color: {COLOR_PRIMARY};
+                border: 1px solid #C7D2FE;
+                border-radius: 8px;
+                padding: 10px 16px;
+                font-size: 13px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{ background-color: #D1D9FF; }}
+        """)
+        btn_historico.clicked.connect(self._alternar_ou_consultar_historico)
+
+        btn_novo = QPushButton("Criar pedido")
+        btn_novo.setCursor(QCursor(Qt.PointingHandCursor))
+        btn_novo.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {COLOR_WHITE};
+                color: {COLOR_PRIMARY};
+                border: 1px solid {COLOR_BORDER};
+                border-radius: 8px;
+                padding: 10px 14px;
+                font-size: 13px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{ background-color: #F8FAFC; }}
+        """)
+        btn_novo.clicked.connect(self.abrir_novo_pedido_solicitado.emit)
+
+        btn_ver = QPushButton("Meus pedidos")
+        btn_ver.setCursor(QCursor(Qt.PointingHandCursor))
+        btn_ver.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {COLOR_WHITE};
+                color: {COLOR_PRIMARY};
+                border: 1px solid {COLOR_BORDER};
+                border-radius: 8px;
+                padding: 10px 14px;
+                font-size: 13px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{ background-color: #F8FAFC; }}
+        """)
+        btn_ver.clicked.connect(self.abrir_acompanhar_solicitado.emit)
+
+        acoes.addWidget(btn_informar_venda)
+        acoes.addWidget(btn_historico)
+        acoes.addWidget(btn_novo)
+        acoes.addWidget(btn_ver)
+        acoes.addStretch()
+        layout.addLayout(acoes)
+
+        self.historico_box = QFrame()
+        self.historico_box.setStyleSheet(f"""
+            QFrame {{
+                background-color: #F8FAFC;
+                border: 1px solid #E2E8F0;
+                border-radius: 12px;
+            }}
+        """)
+        hist_layout = QVBoxLayout(self.historico_box)
+        hist_layout.setContentsMargins(18, 16, 18, 16)
+        hist_layout.setSpacing(12)
+
+        filtro_row = QHBoxLayout()
+        lbl_hist = QLabel("Histórico de vendas diárias")
+        lbl_hist.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 15px; font-weight: 700;")
+        filtro_row.addWidget(lbl_hist)
+        filtro_row.addStretch()
+
+        filtro_row.addWidget(QLabel("Mês:"))
+        self.combo_mes = QComboBox()
+        for num, nome in MESES_PT:
+            self.combo_mes.addItem(nome, num)
+        mes_atual = QDate.currentDate().month()
+        idx_mes = self.combo_mes.findData(mes_atual)
+        if idx_mes != -1:
+            self.combo_mes.setCurrentIndex(idx_mes)
+        self.combo_mes.currentIndexChanged.connect(self._on_filtro_alterado)
+        filtro_row.addWidget(self.combo_mes)
+
+        filtro_row.addWidget(QLabel("Ano:"))
+        self.combo_ano = QComboBox()
+        ano_atual = QDate.currentDate().year()
+        for ano in range(ano_atual + 1, ano_atual - 5, -1):
+            self.combo_ano.addItem(str(ano), ano)
+        self.combo_ano.currentIndexChanged.connect(self._on_filtro_alterado)
+        filtro_row.addWidget(self.combo_ano)
+
+        self.lbl_total_periodo = QLabel("Total no filtro: R$ 0,00 (0 lançamentos)")
+        self.lbl_total_periodo.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 12px; font-weight: 700;")
+        filtro_row.addWidget(self.lbl_total_periodo)
+        hist_layout.addLayout(filtro_row)
+
+        self.tabela_vendas = QTableWidget(0, 4)
+        self.tabela_vendas.setHorizontalHeaderLabels(["Data", "Qtd. vendas", "Valor total", "Observação"])
+        self.tabela_vendas.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.tabela_vendas.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tabela_vendas.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.tabela_vendas.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.tabela_vendas.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tabela_vendas.setAlternatingRowColors(True)
+        self.tabela_vendas.setMinimumHeight(210)
+        hist_layout.addWidget(self.tabela_vendas)
+
+        layout.addWidget(self.historico_box)
+
+        painel_info = QFrame()
+        painel_info.setStyleSheet(f"""
+            QFrame {{
+                background-color: #F8FAFC;
+                border: 1px solid #E2E8F0;
+                border-radius: 12px;
+            }}
+        """)
+        info_layout = QVBoxLayout(painel_info)
+        info_layout.setContentsMargins(18, 14, 18, 14)
+        info_layout.setSpacing(6)
+
+        lbl_det_tit = QLabel("Orientações e dados da conta")
+        lbl_det_tit.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 14px; font-weight: 700;")
+        self.lbl_loja = QLabel("Loja: —")
+        self.lbl_cnpj = QLabel("CNPJ: —")
+        self.lbl_regra = QLabel(
+            "• O crédito disponível considera o limite ativo do parceiro menos os pedidos em aberto/faturados.\n"
+            "• Permite apenas um lançamento diário por loja/data. As vendas são consultadas e enviadas à API."
+        )
+        self.lbl_regra.setWordWrap(True)
+        for lbl in (self.lbl_loja, self.lbl_cnpj, self.lbl_regra):
+            lbl.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 12px;")
+
+        info_layout.addWidget(lbl_det_tit)
+        info_layout.addWidget(self.lbl_loja)
+        info_layout.addWidget(self.lbl_cnpj)
+        info_layout.addWidget(self.lbl_regra)
+        layout.addWidget(painel_info)
+
+        scroll.setWidget(container)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(scroll)
+
+    def _criar_kpi(self, titulo: str, valor: str):
+        card = QFrame()
+        card.setStyleSheet(f"""
+            QFrame {{
+                background-color: {COLOR_WHITE};
+                border: 1px solid #E2E8F0;
+                border-radius: 10px;
+            }}
+        """)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lbl = QLabel(titulo)
+        lbl.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 11px; font-weight: 700;")
+        val = QLabel(valor)
+        val.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 18px; font-weight: 700;")
+        lay.addWidget(lbl)
+        lay.addWidget(val)
+        return card, val
+
+    def _on_atualizar(self):
+        self.atualizar_solicitado.emit()
+        self.carregar_historico(sincronizar_api=True)
+
+    def _on_filtro_alterado(self):
+        self.carregar_historico(sincronizar_api=True)
+
+    def _headers_api(self) -> dict | None:
+        if not callable(self._api_context_getter):
+            return None
+        ctx = self._api_context_getter() or {}
+        api_key = (ctx.get("api_key") or "").strip()
+        token = (ctx.get("token") or "").strip()
+        base_url = (ctx.get("base_url") or API_BASE_URL).strip()
+        if not base_url or not API_VENDAS_ENDPOINT:
+            return None
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["X-API-KEY"] = api_key
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return {
+            "url": urljoin(base_url.rstrip("/") + "/", API_VENDAS_ENDPOINT.lstrip("/")),
+            "headers": headers,
+            "has_auth": bool(api_key or token),
+        }
+
+    def _ja_existe_venda_no_dia(self, data_iso: str, parceiro_id) -> bool:
+        for reg in self._registros:
+            norm = _normalizar_registro_venda(reg)
+            if norm["data"] == data_iso and norm["parceiro_id"] == parceiro_id:
+                return True
+        return False
+
+    def _buscar_vendas_api(self, mes: int | None = None, ano: int | None = None) -> list[dict] | None:
+        cfg = self._headers_api()
+        if not cfg:
+            return None
+        params = {}
+        parceiro_id = self._parceiro_atual.get("id")
+        if parceiro_id is not None:
+            params["parceiro_id"] = parceiro_id
+        if mes:
+            params["mes"] = mes
+        if ano:
+            params["ano"] = ano
+        try:
+            resp = requests.get(cfg["url"], headers=cfg["headers"], params=params, timeout=5)
+            if resp.status_code != 200:
+                return None
+            payload = resp.json()
+            if isinstance(payload, dict):
+                brutos = payload.get("resultados") or payload.get("results") or []
+            elif isinstance(payload, list):
+                brutos = payload
+            else:
+                brutos = []
+            return [_normalizar_registro_venda(item) for item in brutos if isinstance(item, dict)]
+        except Exception:
+            return None
+
+    def _enviar_venda_api(self, registro: dict) -> tuple[bool, str]:
+        cfg = self._headers_api()
+        if not cfg or not cfg["has_auth"]:
+            return False, "sem_api"
+        try:
+            resp = requests.post(cfg["url"], headers=cfg["headers"], json=registro, timeout=6)
+            if resp.status_code in (200, 201):
+                try:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        registro.update(_normalizar_registro_venda({**registro, **data}))
+                except Exception:
+                    pass
+                return True, ""
+            if resp.status_code == 409:
+                return False, "duplicada"
+            try:
+                detalhe = str(resp.json().get("detail") or "")
+            except Exception:
+                detalhe = resp.text or ""
+            if "já existe" in detalhe.lower() or "duplicate" in detalhe.lower() or "unique" in detalhe.lower():
+                return False, "duplicada"
+            return False, detalhe or f"HTTP {resp.status_code}"
+        except Exception as exc:
+            return False, str(exc)
+
+    def _abrir_dialog_venda_diaria(self):
+        dialog = InformarVendaDialog(self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        parceiro_id = self._parceiro_atual.get("id")
+        registro = _normalizar_registro_venda({
+            **dialog.obter_dados(),
+            "parceiro_id": parceiro_id,
+            "loja": self._parceiro_atual.get("nome", ""),
+        })
+
+        # Garante visão atualizada antes de checar duplicidade
+        remotos = self._buscar_vendas_api(mes=registro["mes"], ano=registro["ano"])
+        if remotos is not None:
+            self._mesclar_registros(remotos)
+
+        if self._ja_existe_venda_no_dia(registro["data"], parceiro_id):
+            QMessageBox.warning(
+                self,
+                "Lançamento duplicado",
+                f"Já existe uma venda diária registrada para {registro['data_formatada']}. "
+                "Não é permitido lançar dois valores diários para a mesma data.",
+            )
+            return
+
+        ok_api, motivo = self._enviar_venda_api(registro)
+        if motivo == "duplicada":
+            QMessageBox.warning(
+                self,
+                "Lançamento duplicado",
+                f"O servidor recusou o lançamento: já existe venda registrada para {registro['data_formatada']}.",
+            )
+            self.carregar_historico(sincronizar_api=True)
+            return
+
+        if not ok_api and motivo != "sem_api":
+            QMessageBox.warning(
+                self,
+                "Falha ao cadastrar na API",
+                f"Não foi possível registrar a venda no servidor ({motivo}).",
+            )
+            return
+
+        self._mesclar_registros([registro])
+        _salvar_vendas_locais(self._registros)
+
+        ano_reg = registro["ano"]
+        if self.combo_ano.findData(ano_reg) == -1:
+            self.combo_ano.insertItem(0, str(ano_reg), ano_reg)
+        idx_ano = self.combo_ano.findData(ano_reg)
+        if idx_ano != -1:
+            self.combo_ano.setCurrentIndex(idx_ano)
+        idx_mes = self.combo_mes.findData(registro["mes"])
+        if idx_mes != -1:
+            self.combo_mes.setCurrentIndex(idx_mes)
+
+        self.historico_box.setVisible(True)
+        self._renderizar_historico()
+        self.venda_diaria_registrada.emit(registro)
+
+        aviso_extra = "" if ok_api else "\n(Salvo localmente; API indisponível ou sem chave configurada.)"
+        QMessageBox.information(
+            self,
+            "Venda registrada",
+            f"Venda de {formatar_moeda_brl(registro['valor'])} registrada para {registro['data_formatada']}.{aviso_extra}",
+        )
+
+    def _mesclar_registros(self, novos: list[dict]):
+        mapa = {_chave_venda_diaria(r): _normalizar_registro_venda(r) for r in self._registros}
+        for novo in novos:
+            norm = _normalizar_registro_venda(novo)
+            chave = _chave_venda_diaria(norm)
+            existente = mapa.get(chave)
+            if existente is None or norm.get("id") is not None:
+                mapa[chave] = {**(existente or {}), **norm}
+        self._registros = list(mapa.values())
+
+    def _alternar_ou_consultar_historico(self):
+        self.carregar_historico(sincronizar_api=True)
+        if not self.historico_box.isVisible():
+            self.historico_box.setVisible(True)
+
+    def carregar_historico(self, sincronizar_api: bool = False):
+        self._registros = [_normalizar_registro_venda(r) for r in _carregar_vendas_locais()]
+
+        mes_atual = self.combo_mes.currentData() if hasattr(self, "combo_mes") else None
+        ano_atual_filtro = self.combo_ano.currentData() if hasattr(self, "combo_ano") else None
+        if sincronizar_api:
+            remotos = self._buscar_vendas_api(mes=mes_atual or None, ano=ano_atual_filtro or None)
+            if remotos is not None:
+                self._mesclar_registros(remotos)
+                _salvar_vendas_locais(self._registros)
+
+        anos = {int(r.get("ano", 0)) for r in self._registros if r.get("ano")}
+        ano_atual = QDate.currentDate().year()
+        anos.update(range(ano_atual + 1, ano_atual - 5, -1))
+        ano_selecionado = self.combo_ano.currentData() if hasattr(self, "combo_ano") else ano_atual
+
+        self.combo_ano.blockSignals(True)
+        self.combo_ano.clear()
+        for ano in sorted(anos, reverse=True):
+            self.combo_ano.addItem(str(ano), ano)
+        idx = self.combo_ano.findData(ano_selecionado)
+        self.combo_ano.setCurrentIndex(idx if idx != -1 else 0)
+        self.combo_ano.blockSignals(False)
+
+        self._renderizar_historico()
+
+    def _renderizar_historico(self):
+        mes_filtro = self.combo_mes.currentData()
+        ano_filtro = self.combo_ano.currentData()
+        parceiro_id = self._parceiro_atual.get("id")
+
+        filtrados = []
+        for r in self._registros:
+            norm = _normalizar_registro_venda(r)
+            if parceiro_id is not None and norm["parceiro_id"] not in (None, parceiro_id):
+                continue
+            if mes_filtro and norm["mes"] != mes_filtro:
+                continue
+            if ano_filtro and norm["ano"] != ano_filtro:
+                continue
+            filtrados.append(norm)
+
+        filtrados.sort(key=lambda item: str(item.get("data", "")), reverse=True)
+
+        self.tabela_vendas.setRowCount(len(filtrados))
+        total_valor = 0.0
+        for row, item in enumerate(filtrados):
+            valor = _to_float(item.get("valor"), 0.0)
+            total_valor += valor
+            data_txt = item.get("data_formatada") or str(item.get("data", ""))
+            qtd_txt = str(item.get("quantidade", 0))
+            obs_txt = str(item.get("observacao", "") or "—")
+
+            self.tabela_vendas.setItem(row, 0, QTableWidgetItem(data_txt))
+            self.tabela_vendas.setItem(row, 1, QTableWidgetItem(qtd_txt))
+            self.tabela_vendas.setItem(row, 2, QTableWidgetItem(formatar_moeda_brl(valor)))
+            self.tabela_vendas.setItem(row, 3, QTableWidgetItem(obs_txt))
+
+        self.lbl_total_periodo.setText(
+            f"Total no filtro: {formatar_moeda_brl(total_valor)} ({len(filtrados)} lançamentos)"
+        )
+
+    def atualizar_dados(self, parceiro: dict):
+        self._parceiro_atual = dict(parceiro or {})
+        limite = _to_float(parceiro.get("limite_credito"), 0.0)
+        usado = _to_float(parceiro.get("credito_usado"), 0.0)
+        disponivel = max(0.0, limite - usado) if limite > 0 else 0.0
+        pct = (usado / limite * 100.0) if limite > 0 else 0.0
+
+        self.kpi_limite[1].setText(formatar_moeda_brl(limite))
+        self.kpi_usado[1].setText(formatar_moeda_brl(usado))
+        self.kpi_disponivel[1].setText(formatar_moeda_brl(disponivel))
+        self.kpi_utilizacao[1].setText(f"{pct:.1f}%" if limite > 0 else "—")
+
+        cidade_uf = f"{parceiro.get('cidade', '')} - {parceiro.get('estado', '')}".strip(" -")
+        self.lbl_loja.setText(f"Loja: {parceiro.get('nome', '—')} ({cidade_uf or '—'})")
+        self.lbl_cnpj.setText(f"CNPJ: {parceiro.get('cnpj', '—')}")
+
+
 class ClickableLogoLabel(QLabel):
     clicked = Signal()
 
@@ -457,6 +1115,10 @@ class MainWindow(QMainWindow):
         act_acompanhar = QAction("Meus pedidos", self)
         menu_pedidos.addActions([act_criar, act_acompanhar])
 
+        menu_vendas = menu_bar.addMenu("Vendas")
+        act_informativo = QAction("Informativo", self)
+        menu_vendas.addAction(act_informativo)
+
         menu_estoques = menu_bar.addMenu("Estoques")
         act_inventario = QAction("Inventário", self)
         menu_estoques.addAction(act_inventario)
@@ -478,6 +1140,7 @@ class MainWindow(QMainWindow):
         act_listar_produtos.triggered.connect(lambda: self._navigate("produtos"))
         act_criar.triggered.connect(lambda: self._navigate("criar_pedido"))
         act_acompanhar.triggered.connect(lambda: self._navigate("acompanhar_pedidos"))
+        act_informativo.triggered.connect(lambda: self._navigate("vendas_informativo"))
         act_inventario.triggered.connect(lambda: self._navigate("inventario"))
         act_editar_perfil.triggered.connect(lambda: self._navigate("editar_perfil"))
         act_refresh.triggered.connect(self.reiniciar_sessao_sem_deslogar)
@@ -533,6 +1196,8 @@ class MainWindow(QMainWindow):
             self._parceiro_box.deleteLater()
             self._parceiro_box = self._build_parceiro_box()
             self._header_layout.insertWidget(2, self._parceiro_box, 1)
+        if hasattr(self, "vendas_informativo_page"):
+            self.vendas_informativo_page.atualizar_dados(self.parceiro_info)
 
     def set_credito(self, limite_credito: float, credito_usado: float):
         """Atualiza apenas o limite de crédito e o crédito usado no cabeçalho."""
@@ -541,6 +1206,16 @@ class MainWindow(QMainWindow):
             "limite_credito": _to_float(limite_credito),
             "credito_usado": _to_float(credito_usado),
         })
+
+    def _obter_contexto_api(self) -> dict:
+        base_url = API_BASE_URL
+        if self.api_client is not None and getattr(self.api_client, "base_url", ""):
+            base_url = self.api_client.base_url
+        return {
+            "base_url": base_url,
+            "api_key": self.api_key,
+            "token": self.token,
+        }
 
     def _carregar_parceiro_api(self):
         if self.api_client is not None and hasattr(self.api_client, "obter_parceiro"):
@@ -581,9 +1256,9 @@ class MainWindow(QMainWindow):
         """Reinicia os módulos e sincroniza dados da API mantendo a sessão autenticada."""
         self._carregar_parceiro_api()
 
-        # Remove páginas externas antigas mantendo 'home'
+        # Remove páginas externas antigas mantendo 'home' e 'vendas_informativo'
         for chave, widget in list(self._pages.items()):
-            if chave == "home":
+            if chave in ("home", "vendas_informativo"):
                 continue
             idx = self.stack.indexOf(widget)
             if idx != -1:
@@ -647,6 +1322,13 @@ class MainWindow(QMainWindow):
         )
         self._pages["home"] = self.placeholder_page
         self.stack.addWidget(self.placeholder_page)
+
+        self.vendas_informativo_page = VendasInformativoPage(api_context_getter=self._obter_contexto_api)
+        self.vendas_informativo_page.atualizar_solicitado.connect(self._carregar_parceiro_api)
+        self.vendas_informativo_page.abrir_novo_pedido_solicitado.connect(lambda: self._navigate("criar_pedido"))
+        self.vendas_informativo_page.abrir_acompanhar_solicitado.connect(lambda: self._navigate("acompanhar_pedidos"))
+        self.vendas_informativo_page.atualizar_dados(self.parceiro_info)
+        self.register_page("vendas_informativo", self.vendas_informativo_page)
 
         footer = QFrame()
         footer.setObjectName("footer")
@@ -771,8 +1453,11 @@ class MainWindow(QMainWindow):
 
         if widget is not None:
             self.stack.setCurrentWidget(widget)
-            if key in ("home", "criar_pedido", "acompanhar_pedidos"):
+            if key in ("home", "criar_pedido", "acompanhar_pedidos", "vendas_informativo"):
                 self._carregar_parceiro_api()
+            if key == "vendas_informativo" and hasattr(widget, "atualizar_dados"):
+                widget.atualizar_dados(self.parceiro_info)
+                widget.carregar_historico(sincronizar_api=True)
             if key == "produtos" and self.api_client is not None and hasattr(widget, "carregar_da_api"):
                 widget.carregar_da_api(silencioso=True)
             elif key == "inventario" and self.api_client is not None and hasattr(widget, "carregar_da_api"):

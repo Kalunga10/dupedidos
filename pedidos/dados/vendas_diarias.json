@@ -1,0 +1,26 @@
+[
+  {
+    "id": null,
+    "parceiro_id": 1,
+    "loja": "Colchões Du' Sono - Palmeiras",
+    "data": "2026-12-24",
+    "data_formatada": "24/12/2026",
+    "mes": 12,
+    "ano": 2026,
+    "valor": 10000.0,
+    "quantidade": 6,
+    "observacao": ""
+  },
+  {
+    "id": 1,
+    "parceiro_id": 1,
+    "loja": "",
+    "data": "2026-12-25",
+    "data_formatada": "25/12/2026",
+    "mes": 12,
+    "ano": 2026,
+    "valor": 220.0,
+    "quantidade": 12,
+    "observacao": ""
+  }
+]

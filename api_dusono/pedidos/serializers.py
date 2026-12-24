@@ -7,6 +7,20 @@ from rest_framework import serializers
 from contas.models import ApiClientKey
 from .models import ItemPedido, Pedido
 
+MAPA_STATUS_PEDIDO = {
+    "CRIADO": Pedido.STATUS_CRIADO,
+    "EM_ANALISE": Pedido.STATUS_EM_ANALISE,
+    "EM ANÁLISE": Pedido.STATUS_EM_ANALISE,
+    "APROVADO": Pedido.STATUS_APROVADO,
+    "EM_PRODUCAO": Pedido.STATUS_EM_PRODUCAO,
+    "EM PRODUÇÃO": Pedido.STATUS_EM_PRODUCAO,
+    "FATURADO": Pedido.STATUS_FATURADO,
+    "EM_ROTA": Pedido.STATUS_EM_ROTA,
+    "EM ROTA": Pedido.STATUS_EM_ROTA,
+    "ENTREGUE": Pedido.STATUS_ENTREGUE,
+    "CANCELADO": Pedido.STATUS_CANCELADO,
+}
+
 
 def _somente_digitos(valor: str) -> str:
     return re.sub(r"\D", "", valor or "")
@@ -76,8 +90,6 @@ class PedidoSerializer(serializers.ModelSerializer):
             "id",
             "parceiro_cnpj",
             "loja_nome",
-            "status",
-            "chave_nf",
             "total_congelado",
             "dia_criacao",
             "dia_semana",
@@ -152,6 +164,25 @@ class PedidoSerializer(serializers.ModelSerializer):
                 return cnpj, nome
 
         return "", ""
+
+    def to_internal_value(self, data):
+        if isinstance(data, dict) and "status" in data and data["status"] is not None:
+            data = data.copy()
+            texto = str(data["status"]).strip()
+            chave = texto.upper()
+            if chave in MAPA_STATUS_PEDIDO:
+                data["status"] = MAPA_STATUS_PEDIDO[chave]
+        return super().to_internal_value(data)
+
+    def validate_status(self, valor):
+        texto = str(valor or "").strip()
+        chave = texto.upper()
+        if chave in MAPA_STATUS_PEDIDO:
+            return MAPA_STATUS_PEDIDO[chave]
+        valores_validos = {code for code, _ in Pedido.STATUS_CHOICES}
+        if texto in valores_validos:
+            return texto
+        raise serializers.ValidationError(f"Status inválido: {valor}")
 
     def validate(self, attrs):
         request = self.context.get("request")

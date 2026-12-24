@@ -1,4 +1,4 @@
-import json
+import importlib.util
 import math
 import os
 import random
@@ -9,7 +9,7 @@ import requests
 from PySide6.QtCore import Qt, Signal, QTimer, QDateTime, QDate, QLocale, QPointF, QRectF
 from PySide6.QtGui import QPixmap, QAction, QPainter, QFont, QColor, QPen, QPainterPath, QCursor, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QFrame, QStackedWidget, QMessageBox, QPushButton, QScrollArea,
     QDialog, QDateEdit, QDoubleSpinBox, QSpinBox, QLineEdit, QComboBox,
     QTableWidget, QTableWidgetItem, QHeaderView, QFormLayout
@@ -59,6 +59,52 @@ MESES_PT = [
     (11, "Novembro"),
     (12, "Dezembro"),
 ]
+
+
+def _carregar_pagina_externa(modulo_nome: str, classe_nome: str, arquivos: list[str]):
+    try:
+        modulo = __import__(modulo_nome, fromlist=[classe_nome])
+        classe = getattr(modulo, classe_nome, None)
+        if classe is not None:
+            return classe
+    except ImportError:
+        pass
+
+    base_dir = Path(__file__).resolve().parent
+    for nome_arquivo in arquivos:
+        caminho = base_dir / nome_arquivo
+        if caminho.exists():
+            spec_name = f"{modulo_nome}_dyn"
+            if spec_name in sys.modules:
+                classe = getattr(sys.modules[spec_name], classe_nome, None)
+                if classe is not None:
+                    return classe
+            spec = importlib.util.spec_from_file_location(spec_name, str(caminho))
+            if spec and spec.loader:
+                modulo = importlib.util.module_from_spec(spec)
+                sys.modules[spec_name] = modulo
+                spec.loader.exec_module(modulo)
+                classe = getattr(modulo, classe_nome, None)
+                if classe is not None:
+                    return classe
+    return None
+
+
+AdminParceirosPage = _carregar_pagina_externa(
+    "admin_parceiros",
+    "AdminParceirosPage",
+    ["admin_parceiros.pyw", "admin_parceiros.py"],
+)
+AdminVendasPageExterno = _carregar_pagina_externa(
+    "admin_vendas",
+    "AdminVendasPage",
+    ["admin_vendas.pyw", "admin_vendas.py"],
+)
+AdminPedidosPageExterno = _carregar_pagina_externa(
+    "admin_pedidos",
+    "AdminPedidosPage",
+    ["admin_pedidos.pyw", "admin_pedidos.py"],
+)
 
 
 def _to_float(valor, padrao: float = 0.0) -> float:
@@ -392,13 +438,14 @@ class AdminInformarVendaDialog(QDialog):
         }
 
 
-class AdminVendasPage(QFrame):
-    """Tela administrativa para consultar e lançar vendas diárias de todas as lojas."""
+class AdminVendasFallbackPage(QFrame):
+    """Fallback da tela de vendas diárias caso admin_vendas.pyw não exista."""
 
-    def __init__(self, api_context_getter=None, parent=None):
+    def __init__(self, api_context_getter=None, pode_lancar: bool = True, parent=None):
         super().__init__(parent)
         self.setObjectName("card")
         self._api_context_getter = api_context_getter
+        self._pode_lancar = pode_lancar
         self._parceiros: list[dict] = []
         self._registros: list[dict] = []
         _limpar_cache_vendas_legado()
@@ -426,9 +473,9 @@ class AdminVendasPage(QFrame):
         header.addLayout(tit_box)
         header.addStretch()
 
-        btn_novo = QPushButton("Informar venda diária")
-        btn_novo.setCursor(QCursor(Qt.PointingHandCursor))
-        btn_novo.setStyleSheet(f"""
+        self.btn_novo = QPushButton("Informar venda diária")
+        self.btn_novo.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_novo.setStyleSheet(f"""
             QPushButton {{
                 background-color: {COLOR_PRIMARY};
                 color: {COLOR_WHITE};
@@ -440,7 +487,8 @@ class AdminVendasPage(QFrame):
             }}
             QPushButton:hover {{ background-color: {COLOR_PRIMARY_HOVER}; }}
         """)
-        btn_novo.clicked.connect(self._abrir_dialog_venda)
+        self.btn_novo.clicked.connect(self._abrir_dialog_venda)
+        self.btn_novo.setVisible(self._pode_lancar)
 
         btn_atualizar = QPushButton("Atualizar")
         btn_atualizar.setCursor(QCursor(Qt.PointingHandCursor))
@@ -458,17 +506,17 @@ class AdminVendasPage(QFrame):
         """)
         btn_atualizar.clicked.connect(self.carregar_dados)
 
-        header.addWidget(btn_novo)
+        header.addWidget(self.btn_novo)
         header.addWidget(btn_atualizar)
         layout.addLayout(header)
 
         filtro_box = QFrame()
-        filtro_box.setStyleSheet(f"""
-            QFrame {{
+        filtro_box.setStyleSheet("""
+            QFrame {
                 background-color: #F8FAFC;
                 border: 1px solid #E2E8F0;
                 border-radius: 12px;
-            }}
+            }
         """)
         filtro_row = QHBoxLayout(filtro_box)
         filtro_row.setContentsMargins(16, 12, 16, 12)
@@ -621,6 +669,9 @@ class AdminVendasPage(QFrame):
             self.lbl_resumo.setText(f"Total: {formatar_moeda_brl(total)} ({len(registros)} lançamentos)")
 
     def _abrir_dialog_venda(self):
+        if not self._pode_lancar:
+            QMessageBox.information(self, "Permissão restrita", "Apenas gerentes podem lançar vendas.")
+            return
         if not self._parceiros:
             self._carregar_parceiros()
         parceiros_dlg = self._parceiros or [
@@ -666,7 +717,7 @@ class AdminVendasPage(QFrame):
 
 
 class AdminModuloResumoPage(QFrame):
-    """Tela administrativa genérica para consulta de endpoints REST (Parceiros, Pedidos, Produtos, Estoques)."""
+    """Tela administrativa genérica para consulta de endpoints REST (Pedidos, Produtos, Estoques e fallback)."""
 
     def __init__(self, titulo: str, endpoint: str, api_context_getter=None, parent=None):
         super().__init__(parent)
@@ -765,15 +816,40 @@ class AdminModuloResumoPage(QFrame):
 class AdminMainWindow(QMainWindow):
     logout_requested = Signal()
 
-    def __init__(self, username: str = "Admin", token: str = "", api_key: str = "", base_url: str = "", parent=None):
+    def __init__(
+        self,
+        username: str = "Admin",
+        token: str = "",
+        api_key: str = "",
+        base_url: str = "",
+        perfil: str = "fabrica",
+        papel: str = "",
+        usuario_fabrica: dict | None = None,
+        api_client=None,
+        parent=None,
+    ):
         super().__init__(parent)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.username = username
         self.token = token
         self.api_key = api_key
-        self.base_url = base_url or API_BASE_URL
+        self.base_url = (getattr(api_client, "base_url", "") or base_url or API_BASE_URL).strip()
+        self.perfil = (perfil or getattr(api_client, "perfil", "") or "fabrica").strip().lower()
+        papel_resolvido = (
+            papel
+            or (usuario_fabrica or {}).get("papel")
+            or getattr(api_client, "papel", "")
+            or "gerente"
+        )
+        self.papel = str(papel_resolvido).strip().lower() or "gerente"
+        self._is_gerente = self.papel in ("gerente", "admin")
         self._pages: dict[str, QWidget] = {}
+        self._navegando = False
+        self._encerrando = False
+        self._sair_definitivo = False
 
-        self.setWindowTitle("Du'sono - Administração")
+        titulo_papel = "Gerente" if self._is_gerente else "Conferente"
+        self.setWindowTitle(f"Du'sono - Administração ({titulo_papel})")
         self.resize(1100, 700)
         self.setMinimumSize(840, 540)
         self.setWindowState(self.windowState() | Qt.WindowMaximized)
@@ -810,12 +886,14 @@ class AdminMainWindow(QMainWindow):
         mb.addAction(act_home)
 
         menu_parceiros = mb.addMenu("Parceiros")
-        act_parceiros = QAction("Listar parceiros", self)
+        act_parceiros = QAction("Gerir parceiros", self)
         menu_parceiros.addAction(act_parceiros)
+        menu_parceiros.menuAction().setVisible(self._is_gerente)
 
         menu_vendas = mb.addMenu("Vendas diárias")
         act_vendas = QAction("Consultar / Informar vendas", self)
         menu_vendas.addAction(act_vendas)
+        menu_vendas.menuAction().setVisible(self._is_gerente)
 
         menu_pedidos = mb.addMenu("Pedidos")
         act_pedidos = QAction("Acompanhar pedidos", self)
@@ -824,6 +902,7 @@ class AdminMainWindow(QMainWindow):
         menu_produtos = mb.addMenu("Produtos")
         act_produtos = QAction("Catálogo", self)
         menu_produtos.addAction(act_produtos)
+        menu_produtos.menuAction().setVisible(self._is_gerente)
 
         menu_estoques = mb.addMenu("Estoques")
         act_estoques = QAction("Saldos por loja", self)
@@ -834,6 +913,9 @@ class AdminMainWindow(QMainWindow):
         mb.addAction(act_refresh)
 
         mb.addSeparator()
+        act_trocar = QAction("Trocar utilizador", self)
+        mb.addAction(act_trocar)
+
         act_sair = QAction("Sair", self)
         mb.addAction(act_sair)
 
@@ -844,7 +926,8 @@ class AdminMainWindow(QMainWindow):
         act_produtos.triggered.connect(lambda: self._navigate("produtos"))
         act_estoques.triggered.connect(lambda: self._navigate("estoques"))
         act_refresh.triggered.connect(self._refresh_atual)
-        act_sair.triggered.connect(self.close)
+        act_trocar.triggered.connect(self._trocar_usuario)
+        act_sair.triggered.connect(self._sair_aplicacao)
 
     def _build_ui(self):
         central = QWidget()
@@ -866,7 +949,8 @@ class AdminMainWindow(QMainWindow):
             lbl_logo.setPixmap(scaled)
             lbl_logo.setFixedSize(170, 54)
 
-        lbl_admin = QLabel("<b>Painel Administrativo</b> — Du'sono Colchões e Estofados")
+        papel_label = "Gerente" if self._is_gerente else "Conferente"
+        lbl_admin = QLabel(f"<b>Painel Administrativo ({papel_label})</b> — Du'sono Colchões e Estofados")
         lbl_admin.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 15px;")
 
         h_lay.addWidget(lbl_logo)
@@ -878,9 +962,30 @@ class AdminMainWindow(QMainWindow):
         self._pages["home"] = banner
         self.stack.addWidget(banner)
 
-        self._pages["vendas"] = AdminVendasPage(self._ctx)
-        self._pages["parceiros"] = AdminModuloResumoPage("Parceiros", API_PARCEIROS_ENDPOINT, self._ctx)
-        self._pages["pedidos"] = AdminModuloResumoPage("Pedidos", API_PEDIDOS_ENDPOINT, self._ctx)
+        vendas_cls = AdminVendasPageExterno or AdminVendasFallbackPage
+        page_vendas = vendas_cls(self._ctx, pode_lancar=self._is_gerente)
+        self._pages["vendas"] = page_vendas
+
+        if AdminParceirosPage is not None:
+            page_parceiros = AdminParceirosPage(self._ctx, API_PARCEIROS_ENDPOINT)
+            if hasattr(page_parceiros, "parceiros_atualizados"):
+                if hasattr(page_vendas, "carregar_dados"):
+                    page_parceiros.parceiros_atualizados.connect(page_vendas.carregar_dados)
+                elif hasattr(page_vendas, "_carregar_parceiros"):
+                    page_parceiros.parceiros_atualizados.connect(page_vendas._carregar_parceiros)
+            self._pages["parceiros"] = page_parceiros
+        else:
+            self._pages["parceiros"] = AdminModuloResumoPage("Parceiros", API_PARCEIROS_ENDPOINT, self._ctx)
+
+        if AdminPedidosPageExterno is not None:
+            self._pages["pedidos"] = AdminPedidosPageExterno(
+                self._ctx,
+                API_PEDIDOS_ENDPOINT,
+                pode_editar=self._is_gerente,
+            )
+        else:
+            self._pages["pedidos"] = AdminModuloResumoPage("Pedidos", API_PEDIDOS_ENDPOINT, self._ctx)
+
         self._pages["produtos"] = AdminModuloResumoPage("Produtos", API_PRODUTOS_ENDPOINT, self._ctx)
         self._pages["estoques"] = AdminModuloResumoPage("Estoques", API_ESTOQUES_ENDPOINT, self._ctx)
 
@@ -906,35 +1011,108 @@ class AdminMainWindow(QMainWindow):
         self.setCentralWidget(central)
 
     def _navigate(self, key: str):
+        if self._navegando or self._encerrando:
+            return
+        if key in ("parceiros", "vendas", "produtos") and not self._is_gerente:
+            QMessageBox.information(self, "Acesso restrito", "Este módulo é exclusivo para gerentes.")
+            return
         page = self._pages.get(key)
         if page is None:
             return
-        self.stack.setCurrentWidget(page)
-        if hasattr(page, "carregar_dados"):
-            page.carregar_dados()
-        elif hasattr(page, "carregar"):
-            page.carregar()
+
+        ja_ativa = self.stack.currentWidget() is page
+        self._navegando = True
+        try:
+            if not ja_ativa:
+                self.stack.setCurrentWidget(page)
+            if hasattr(page, "carregar_dados"):
+                page.carregar_dados()
+            elif hasattr(page, "carregar"):
+                page.carregar()
+        finally:
+            self._navegando = False
 
     def _refresh_atual(self):
+        if self._encerrando or self._navegando:
+            return
         page = self.stack.currentWidget()
-        if hasattr(page, "carregar_dados"):
-            page.carregar_dados()
-        elif hasattr(page, "carregar"):
-            page.carregar()
-        self._atualizar_rodape()
+        self._navegando = True
+        try:
+            if hasattr(page, "carregar_dados"):
+                page.carregar_dados()
+            elif hasattr(page, "carregar"):
+                page.carregar()
+            self._atualizar_rodape()
+        finally:
+            self._navegando = False
 
     def _atualizar_rodape(self):
         agora = QDateTime.currentDateTime()
         self.lbl_saudacao.setText(f"{saudacao_por_hora(agora.time().hour())}, {self.username}.")
         self.lbl_data.setText(formatar_data_pt(agora))
 
+    def _trocar_usuario(self):
+        if self._encerrando:
+            return
+        self._encerrando = True
+        self._parar_timers()
+        self.logout_requested.emit()
+
+    def _parar_timers(self):
+        if hasattr(self, "_timer") and self._timer.isActive():
+            self._timer.stop()
+        banner = self._pages.get("home")
+        if hasattr(banner, "stop_animation"):
+            banner.stop_animation()
+
+    def _fechar_outras_janelas(self, app: QApplication):
+        app.setProperty("active_main_window", None)
+        app.setProperty("active_login_window", None)
+        for w in list(app.topLevelWidgets()):
+            if w is not self:
+                w.close()
+
+    def _sair_aplicacao(self):
+        if self._sair_definitivo:
+            return
+        self._sair_definitivo = True
+        self._encerrando = True
+        self._parar_timers()
+        app = QApplication.instance()
+        if app is not None:
+            self._fechar_outras_janelas(app)
+        self.close()
+        if app is not None:
+            app.quit()
+        sys.exit(0)
+
+    def closeEvent(self, event):
+        self._parar_timers()
+        if not self._encerrando:
+            self._sair_definitivo = True
+            self._encerrando = True
+            app = QApplication.instance()
+            if app is not None:
+                self._fechar_outras_janelas(app)
+                QTimer.singleShot(0, app.quit)
+        super().closeEvent(event)
+
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)
+    existing = app.property("active_main_window")
+    if isinstance(existing, AdminMainWindow) and existing.isVisible():
+        existing.raise_()
+        existing.activateWindow()
+        sys.exit(app.exec())
+
     win = AdminMainWindow(
         username="Administrador",
         api_key=os.getenv("DUSONO_ADMIN_API_KEY", ""),
         base_url=API_BASE_URL,
+        papel="gerente",
     )
+    app.setProperty("active_main_window", win)
+    app.aboutToQuit.connect(win._parar_timers)
     win.show()
     sys.exit(app.exec())

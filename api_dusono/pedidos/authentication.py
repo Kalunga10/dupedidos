@@ -19,10 +19,7 @@ class ApiKeyAuthentication(BaseAuthentication):
             ativo=True,
             chave_hash=digest_hex,
         )
-        if prefixo:
-            registro = qs.filter(prefixo=prefixo).first() or qs.first()
-        else:
-            registro = qs.first()
+        registro = qs.filter(prefixo=prefixo).first() or qs.first() if prefixo else qs.first()
 
         if registro is None:
             raise AuthenticationFailed("API Key inválida.")
@@ -30,12 +27,20 @@ class ApiKeyAuthentication(BaseAuthentication):
         if registro.expira_em and registro.expira_em <= timezone.now():
             raise AuthenticationFailed("API Key expirada.")
 
+        escopo_admin = getattr(ApiClientKey, "ESCOPO_ADMIN", "ADMIN")
+        is_admin_key = bool(
+            getattr(registro, "is_admin", False)
+            or (getattr(registro, "escopo", None) == escopo_admin and registro.parceiro_id is None)
+        )
+
         parceiro = registro.parceiro
-        if parceiro is None or not parceiro.ativo:
-            raise AuthenticationFailed("Parceiro inativo.")
+        if not is_admin_key:
+            if parceiro is None or not parceiro.ativo:
+                raise AuthenticationFailed("Parceiro inativo.")
 
         ApiClientKey.objects.filter(pk=registro.pk).update(ultimo_uso=timezone.now())
 
         request.parceiro = parceiro
+        request.api_client_key = registro
         user = getattr(parceiro, "user", None)
         return (user, registro)

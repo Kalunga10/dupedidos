@@ -253,6 +253,35 @@ def _create_eye_button(target_input: QLineEdit, parent=None) -> QPushButton:
     return btn
 
 
+def _encerrar_aplicacao_desktop(local_server: QLocalServer | None = None):
+    app = QApplication.instance()
+    if app is not None:
+        for prop_name in ("active_main_window", "active_login_window"):
+            win = app.property(prop_name)
+            app.setProperty(prop_name, None)
+            if win is not None:
+                try:
+                    win.blockSignals(True)
+                    if hasattr(win, "worker") and win.worker is not None and win.worker.isRunning():
+                        win.worker.quit()
+                        win.worker.wait(1500)
+                    win.close()
+                    win.deleteLater()
+                except Exception:
+                    pass
+    if local_server is not None:
+        try:
+            local_server.close()
+        except Exception:
+            pass
+    try:
+        QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
+    except Exception:
+        pass
+    if app is not None:
+        app.quit()
+
+
 # --- EFEITO DE BRILHO VARREDURA (SHIMMER) NA LOGO ---
 class ShimmerLogoLabel(QWidget):
     def __init__(self, parent=None):
@@ -972,6 +1001,10 @@ class LoginWindow(QWidget):
         if app is not None:
             old_main = app.property("active_main_window")
             if old_main is not None and old_main is not main_window:
+                try:
+                    old_main.destroyed.disconnect(self._on_main_window_closed)
+                except Exception:
+                    pass
                 old_main.close()
             app.setProperty("active_main_window", main_window)
             app.setProperty("active_login_window", None)
@@ -984,6 +1017,9 @@ class LoginWindow(QWidget):
 
     def _on_logout(self, email: str, main_window=None):
         app = QApplication.instance()
+        target = main_window or self.main_window
+        self.main_window = None
+
         login_window = LoginWindow(initial_email=email, initial_profile=self._current_profile())
         login_window.setAttribute(Qt.WA_DeleteOnClose, True)
 
@@ -992,9 +1028,14 @@ class LoginWindow(QWidget):
             app.setProperty("active_main_window", None)
 
         login_window.show()
-        target = main_window or self.main_window
-        self.main_window = None
+        login_window.raise_()
+        login_window.activateWindow()
+
         if target is not None:
+            try:
+                target.destroyed.disconnect(self._on_main_window_closed)
+            except Exception:
+                pass
             target.close()
             target.deleteLater()
 
@@ -1048,9 +1089,7 @@ if __name__ == "__main__":
             sys.exit(0)
 
     def _cleanup_server():
-        if local_server is not None:
-            local_server.close()
-            QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
+        _encerrar_aplicacao_desktop(local_server)
 
     app.aboutToQuit.connect(_cleanup_server)
 

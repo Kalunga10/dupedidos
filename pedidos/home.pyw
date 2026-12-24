@@ -50,6 +50,15 @@ MAIN_WINDOW_CANDIDATES = [
     "principal.pyw",
 ]
 
+FACTORY_WINDOW_CANDIDATES = [
+    "admin/admin.pyw",
+    "admin/admin.py",
+    "telas/fabrica.pyw",
+    "telas/fabrica.py",
+    "telas/admin_fabrica.pyw",
+    "telas/principal_fabrica.pyw",
+]
+
 # Controle de tamanho da logo (mantém proporção e nitidez)
 LOGO_MAX_WIDTH = 300
 LOGO_MAX_HEIGHT = 96
@@ -57,10 +66,20 @@ LOGO_GLOW_ENABLED = True
 
 
 class DusonoApiClient:
-    def __init__(self, base_url: str, api_key: str, token: str = "", parceiro: dict | None = None):
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        token: str = "",
+        parceiro: dict | None = None,
+        perfil: str = "logista",
+        papel: str = "",
+    ):
         self.base_url = base_url.rsplit("/api/v1/login", 1)[0].rstrip("/")
         self.api_key = (api_key or "").strip()
         self.token = token
+        self.perfil = perfil
+        self.papel = papel
         self._parceiro = dict(parceiro) if isinstance(parceiro, dict) else {}
 
     def _headers(self) -> dict:
@@ -70,6 +89,8 @@ class DusonoApiClient:
         return headers
 
     def obter_parceiro(self) -> dict:
+        if self.perfil == "fabrica":
+            return {}
         if not self.base_url or not self.api_key:
             return self._parceiro
         params = {}
@@ -96,22 +117,22 @@ class DusonoApiClient:
         return self._parceiro
 
 
-def _resolve_main_window_path() -> Path:
+def _resolve_candidate_path(candidates: list[str]) -> Path:
     base_dir = Path(__file__).resolve().parent
     search_roots = [base_dir, base_dir.parent, Path.cwd()]
-    for rel in MAIN_WINDOW_CANDIDATES:
+    for rel in candidates:
         for root in search_roots:
             candidate = (root / rel).resolve()
             if candidate.exists() and candidate.is_file():
                 return candidate
-    return (base_dir / MAIN_WINDOW_CANDIDATES[0]).resolve()
+    return (base_dir / candidates[0]).resolve()
 
 
-def _load_main_window_class():
-    path = _resolve_main_window_path()
+def _load_window_class(candidates: list[str], module_name: str, class_names: tuple[str, ...]):
+    path = _resolve_candidate_path(candidates)
     if not path.exists():
         return None, path
-    spec = importlib.util.spec_from_file_location("dusono_principal_module", str(path))
+    spec = importlib.util.spec_from_file_location(module_name, str(path))
     if spec is None or spec.loader is None:
         return None, path
     module = importlib.util.module_from_spec(spec)
@@ -122,14 +143,58 @@ def _load_main_window_class():
             message=r".*Failed to disconnect.*",
         )
         spec.loader.exec_module(module)
-    cls = getattr(module, "MainWindow", None)
-    return cls, path
+    for cls_name in class_names:
+        cls = getattr(module, cls_name, None)
+        if cls is not None:
+            return cls, path
+    return None, path
 
 
-def _build_main_window(main_cls, username: str, token: str, api_key: str, data: dict):
-    parceiro = data.get("parceiro") if isinstance(data, dict) else None
+def _load_main_window_class():
+    return _load_window_class(MAIN_WINDOW_CANDIDATES, "dusono_principal_module", ("MainWindow",))
+
+
+def _load_factory_window_class():
+    return _load_window_class(
+        FACTORY_WINDOW_CANDIDATES,
+        "dusono_fabrica_module",
+        ("AdminMainWindow", "AdminWindow", "FabricaWindow", "MainWindow"),
+    )
+
+
+def _build_main_window(
+    main_cls,
+    username: str,
+    token: str,
+    api_key: str,
+    data: dict,
+    perfil_solicitado: str = "logista",
+):
+    perfil = (
+        data.get("perfil")
+        if isinstance(data, dict) and data.get("perfil")
+        else perfil_solicitado
+    )
+    papel = ""
+    if isinstance(data, dict):
+        papel = str(
+            data.get("papel")
+            or (data.get("usuario", {}) if isinstance(data.get("usuario"), dict) else {}).get("papel")
+            or ""
+        ).strip().lower()
+
+    parceiro = data.get("parceiro") if (isinstance(data, dict) and perfil != "fabrica") else None
     cliente = data.get("cliente", "") if isinstance(data, dict) else ""
-    api_client = DusonoApiClient(API_LOGIN_URL, api_key=api_key, token=token, parceiro=parceiro)
+    usuario_info = data.get("usuario") if isinstance(data, dict) else None
+
+    api_client = DusonoApiClient(
+        API_LOGIN_URL,
+        api_key=api_key,
+        token=token,
+        parceiro=parceiro,
+        perfil=perfil,
+        papel=papel,
+    )
 
     kwargs = {
         "username": username,
@@ -138,6 +203,9 @@ def _build_main_window(main_cls, username: str, token: str, api_key: str, data: 
         "parceiro": parceiro,
         "parceiro_info": parceiro,
         "cliente": cliente,
+        "perfil": perfil,
+        "papel": papel,
+        "usuario_fabrica": usuario_info,
         "api_client": api_client,
     }
     try:
@@ -284,11 +352,12 @@ class ShimmerLogoLabel(QWidget):
 class LoginWorker(QThread):
     finished = Signal(bool, str, dict)
 
-    def __init__(self, username, password, api_key):
+    def __init__(self, username, password, api_key, perfil="logista"):
         super().__init__()
         self.username = (username or "").strip()
         self.password = password or ""
         self.api_key = (api_key or "").strip()
+        self.perfil = "fabrica" if (perfil or "").strip().lower() == "fabrica" else "logista"
 
     def run(self):
         if not self.api_key:
@@ -299,11 +368,12 @@ class LoginWorker(QThread):
             payload = {
                 "usuario": self.username,
                 "senha": self.password,
-                "api_key": self.api_key
+                "api_key": self.api_key,
+                "perfil": self.perfil,
             }
             headers = {
                 "Content-Type": "application/json",
-                "X-API-KEY": self.api_key
+                "X-API-KEY": self.api_key,
             }
 
             if "sua-api.com.br" not in API_LOGIN_URL:
@@ -313,6 +383,8 @@ class LoginWorker(QThread):
                         body = response.json()
                     except ValueError:
                         body = {}
+                    if isinstance(body, dict) and not body.get("perfil"):
+                        body["perfil"] = self.perfil
                     self.finished.emit(True, body.get("message", "Login realizado com sucesso!"), body)
                     return
                 try:
@@ -328,7 +400,11 @@ class LoginWorker(QThread):
                 and self.username.lower() == DEFAULT_LOGIN_EMAIL.lower()
                 and self.password == DEFAULT_LOGIN_PASSWORD
             ):
-                self.finished.emit(True, "Login autorizado!", {"token": "local_session_token"})
+                self.finished.emit(
+                    True,
+                    "Login autorizado!",
+                    {"token": "local_session_token", "perfil": self.perfil},
+                )
             else:
                 self.finished.emit(False, "Usuário ou senha inválidos.", {})
 
@@ -338,9 +414,12 @@ class LoginWorker(QThread):
 
 # --- FORMULÁRIO EM SUSPENSÃO (MODAL) PARA INFORMAR A KEY ---
 class ApiKeyDialog(QDialog):
-    def __init__(self, current_key="", parent=None):
+    def __init__(self, current_key="", perfil="logista", parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Configurar API Key")
+        self.perfil = "fabrica" if (perfil or "").strip().lower() == "fabrica" else "logista"
+        self.setWindowTitle(
+            "Configurar API Key — Fábrica" if self.perfil == "fabrica" else "Configurar API Key"
+        )
         self.setFixedSize(420, 230)
         self.setWindowFlags(
             Qt.Dialog | Qt.CustomizeWindowHint | Qt.WindowTitleHint | Qt.WindowCloseButtonHint
@@ -409,14 +488,21 @@ class ApiKeyDialog(QDialog):
         lbl_title = QLabel("Chave de Acesso (API Key)")
         lbl_title.setObjectName("title")
 
-        lbl_desc = QLabel("Informe a chave fornecida para autenticar este terminal na API da Du'sono.")
+        desc_txt = (
+            "Informe a chave de fábrica (conferente ou gerente) para autenticar este terminal."
+            if self.perfil == "fabrica"
+            else "Informe a chave fornecida para autenticar este terminal na API da Du'sono."
+        )
+        lbl_desc = QLabel(desc_txt)
         lbl_desc.setObjectName("desc")
         lbl_desc.setWordWrap(True)
 
         key_row = QHBoxLayout()
         key_row.setSpacing(6)
         self.input_key = QLineEdit()
-        self.input_key.setPlaceholderText("Ex: ds_live_98a7s9d87a9sd87a...")
+        self.input_key.setPlaceholderText(
+            "Ex: ds_fab_..." if self.perfil == "fabrica" else "Ex: ds_live_98a7s9d87a9sd87a..."
+        )
         self.input_key.setEchoMode(QLineEdit.Password)
         self.input_key.setText(self.api_key)
         self.btn_eye_key = _create_eye_button(self.input_key, self)
@@ -487,7 +573,6 @@ class LoginWindow(QWidget):
         key_name = self._settings_key_name()
         value = str(self.settings.value(key_name, "") or "").strip()
         if not value and self._current_profile() == "logista":
-            # Compatibilidade com chave antiga salva antes da separação por perfil
             value = str(self.settings.value("api_key", "") or "").strip()
         self.api_key = value
 
@@ -701,8 +786,8 @@ class LoginWindow(QWidget):
         key_row.addStretch()
         key_row.addWidget(self.btn_key)
 
-        lbl_user = QLabel("Usuário / E-mail")
-        lbl_user.setObjectName("fieldLabel")
+        self.lbl_user = QLabel("Usuário / E-mail")
+        self.lbl_user.setObjectName("fieldLabel")
         self.input_user = QLineEdit()
         self.input_user.setPlaceholderText("Digite seu usuário ou e-mail")
         if self.initial_email:
@@ -748,7 +833,7 @@ class LoginWindow(QWidget):
         card_layout.addSpacing(4)
         card_layout.addLayout(key_row)
         card_layout.addSpacing(6)
-        card_layout.addWidget(lbl_user)
+        card_layout.addWidget(self.lbl_user)
         card_layout.addWidget(self.input_user)
         card_layout.addWidget(lbl_pass)
         card_layout.addLayout(pass_row)
@@ -759,12 +844,22 @@ class LoginWindow(QWidget):
         card_layout.addStretch()
 
         outer_layout.addWidget(card)
+        self._apply_profile_labels()
 
     def _current_profile(self) -> str:
         return "fabrica" if self.radio_fabrica.isChecked() else "logista"
 
+    def _apply_profile_labels(self):
+        if self._current_profile() == "fabrica":
+            self.lbl_user.setText("Usuário da Fábrica (conferente / gerente)")
+            self.input_user.setPlaceholderText("Digite seu usuário interno da fábrica")
+        else:
+            self.lbl_user.setText("Usuário / E-mail")
+            self.input_user.setPlaceholderText("Digite seu usuário ou e-mail")
+
     def _on_profile_changed(self):
         self.lbl_feedback.setText("")
+        self._apply_profile_labels()
         self._load_api_key_for_profile()
         self._update_key_status()
 
@@ -780,7 +875,8 @@ class LoginWindow(QWidget):
             self.btn_key.setText("🔑 Informar Key")
 
     def open_key_dialog(self):
-        dialog = ApiKeyDialog(current_key=self.api_key, parent=self)
+        perfil = self._current_profile()
+        dialog = ApiKeyDialog(current_key=self.api_key, perfil=perfil, parent=self)
         if dialog.exec() == QDialog.Accepted:
             self._save_api_key_for_profile(dialog.api_key)
             self._update_key_status()
@@ -797,15 +893,7 @@ class LoginWindow(QWidget):
             webbrowser.open(RESET_PASSWORD_URL)
 
     def handle_login(self):
-        if self._current_profile() == "fabrica":
-            self.lbl_feedback.setText("Acesso para Fábrica ainda não configurado.")
-            QMessageBox.information(
-                self,
-                "Acesso Fábrica",
-                "O login da Fábrica ainda será definido. Por enquanto, utilize Logista."
-            )
-            return
-
+        perfil = self._current_profile()
         if not self.api_key:
             self.open_key_dialog()
             if not self.api_key:
@@ -826,7 +914,7 @@ class LoginWindow(QWidget):
             self.worker.quit()
             self.worker.wait(1500)
 
-        self.worker = LoginWorker(username, password, self.api_key)
+        self.worker = LoginWorker(username, password, self.api_key, perfil=perfil)
         self.worker.finished.connect(self.on_login_finished)
         self.worker.start()
 
@@ -838,28 +926,39 @@ class LoginWindow(QWidget):
             self.lbl_feedback.setText(message)
             return
 
-        main_cls, main_path = _load_main_window_class()
-        if main_cls is None:
+        perfil_solicitado = self._current_profile()
+        payload = data if isinstance(data, dict) else {}
+        perfil_retornado = (payload.get("perfil") or perfil_solicitado).strip().lower()
+
+        if perfil_retornado == "fabrica":
+            target_cls, target_path = _load_factory_window_class()
+            if target_cls is None:
+                target_cls, target_path = _load_main_window_class()
+        else:
+            target_cls, target_path = _load_main_window_class()
+
+        if target_cls is None:
             QMessageBox.warning(
                 self,
                 "Tela principal não encontrada",
-                f"Não foi possível carregar MainWindow em '{main_path}'."
+                f"Não foi possível carregar a janela em '{target_path}'."
             )
             return
 
         username = self.input_user.text().strip()
-        token = data.get("token", "") if isinstance(data, dict) else ""
+        token = payload.get("token", "")
 
         try:
             main_window = _build_main_window(
-                main_cls=main_cls,
+                main_cls=target_cls,
                 username=username,
                 token=token,
                 api_key=self.api_key,
-                data=data if isinstance(data, dict) else {},
+                data=payload,
+                perfil_solicitado=perfil_retornado,
             )
         except Exception as exc:
-            self.lbl_feedback.setText(f"Erro ao abrir painel principal:\n{exc}")
+            self.lbl_feedback.setText(f"Erro ao abrir painel:\n{exc}")
             return
 
         main_window.setAttribute(Qt.WA_DeleteOnClose, True)

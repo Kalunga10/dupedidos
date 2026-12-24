@@ -180,27 +180,14 @@ def resolve_first_existing(candidates: list[str]) -> Path:
     return (base_dir / candidates[0]).resolve()
 
 
-def _caminho_historico_vendas() -> Path:
+def _limpar_cache_vendas_legado() -> None:
     base_dir = Path(__file__).resolve().parent
-    data_dir = base_dir.parent / "dados"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    return data_dir / "vendas_diarias.json"
-
-
-def _carregar_vendas_locais() -> list[dict]:
-    caminho = _caminho_historico_vendas()
-    if not caminho.exists():
-        return []
+    caminho = base_dir.parent / "dados" / "vendas_diarias.json"
     try:
-        dados = json.loads(caminho.read_text(encoding="utf-8"))
-        return dados if isinstance(dados, list) else []
+        if caminho.exists():
+            caminho.unlink()
     except Exception:
-        return []
-
-
-def _salvar_vendas_locais(registros: list[dict]) -> None:
-    caminho = _caminho_historico_vendas()
-    caminho.write_text(json.dumps(registros, ensure_ascii=False, indent=2), encoding="utf-8")
+        pass
 
 
 def _normalizar_registro_venda(item: dict) -> dict:
@@ -230,11 +217,6 @@ def _normalizar_registro_venda(item: dict) -> dict:
         "quantidade": int(item.get("quantidade") or 0),
         "observacao": str(item.get("observacao") or "").strip(),
     }
-
-
-def _chave_venda_diaria(item: dict) -> tuple:
-    norm = _normalizar_registro_venda(item)
-    return (norm["parceiro_id"], norm["data"])
 
 
 def _load_module_widget(file_path: Path, module_name: str, class_names: tuple[str, ...]):
@@ -492,7 +474,7 @@ class InformarVendaDialog(QDialog):
 
 
 class VendasInformativoPage(QFrame):
-    """Página interna para Vendas > Informativo."""
+    """Página interna para Vendas > Informativo (exclusivo via API)."""
 
     atualizar_solicitado = Signal()
     abrir_novo_pedido_solicitado = Signal()
@@ -505,6 +487,7 @@ class VendasInformativoPage(QFrame):
         self._api_context_getter = api_context_getter
         self._parceiro_atual = dict(PARCEIRO_PADRAO)
         self._registros: list[dict] = []
+        _limpar_cache_vendas_legado()
         self._build_ui()
         self.carregar_historico()
 
@@ -523,7 +506,7 @@ class VendasInformativoPage(QFrame):
         tit_box = QVBoxLayout()
         lbl_titulo = QLabel("Vendas — Informativo")
         lbl_titulo.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 20px; font-weight: 700;")
-        lbl_sub = QLabel("Resumo operacional da loja, lançamento diário e histórico filtrado por mês/ano.")
+        lbl_sub = QLabel("Resumo operacional da loja, lançamento diário e histórico direto da API.")
         lbl_sub.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 13px;")
         tit_box.addWidget(lbl_titulo)
         tit_box.addWidget(lbl_sub)
@@ -552,7 +535,7 @@ class VendasInformativoPage(QFrame):
         grid.setSpacing(12)
         self.kpi_limite = self._criar_kpi("LIMITE DE CRÉDITO", "R$ 0,00")
         self.kpi_usado = self._criar_kpi("CRÉDITO COMPROMETIDO", "R$ 0,00")
-        self.kpi_disponivel = self._criar_kpi("DISPONÍVEL PARA VENDA", "R$ 0,00")
+        self.kpi_disponivel = self._criar_kpi("DISPONÍVEL PARA USO", "R$ 0,00")
         self.kpi_utilizacao = self._criar_kpi("OCUPAÇÃO DO LIMITE", "0%")
         for idx, (card, _) in enumerate([self.kpi_limite, self.kpi_usado, self.kpi_disponivel, self.kpi_utilizacao]):
             grid.addWidget(card, 0, idx)
@@ -666,6 +649,9 @@ class VendasInformativoPage(QFrame):
         ano_atual = QDate.currentDate().year()
         for ano in range(ano_atual + 1, ano_atual - 5, -1):
             self.combo_ano.addItem(str(ano), ano)
+        idx_ano = self.combo_ano.findData(ano_atual)
+        if idx_ano != -1:
+            self.combo_ano.setCurrentIndex(idx_ano)
         self.combo_ano.currentIndexChanged.connect(self._on_filtro_alterado)
         filtro_row.addWidget(self.combo_ano)
 
@@ -705,7 +691,7 @@ class VendasInformativoPage(QFrame):
         self.lbl_cnpj = QLabel("CNPJ: —")
         self.lbl_regra = QLabel(
             "• O crédito disponível considera o limite ativo do parceiro menos os pedidos em aberto/faturados.\n"
-            "• Permite apenas um lançamento diário por loja/data. As vendas são consultadas e enviadas à API."
+            "• Sem cache local: consulta e grava exclusivamente na API. Permite apenas um lançamento diário por loja/data."
         )
         self.lbl_regra.setWordWrap(True)
         for lbl in (self.lbl_loja, self.lbl_cnpj, self.lbl_regra):
@@ -743,21 +729,21 @@ class VendasInformativoPage(QFrame):
 
     def _on_atualizar(self):
         self.atualizar_solicitado.emit()
-        self.carregar_historico(sincronizar_api=True)
+        self.carregar_historico()
 
     def _on_filtro_alterado(self):
-        self.carregar_historico(sincronizar_api=True)
+        self.carregar_historico()
 
     def _headers_api(self) -> dict | None:
         if not callable(self._api_context_getter):
             return None
         ctx = self._api_context_getter() or {}
-        api_key = (ctx.get("api_key") or "").strip()
-        token = (ctx.get("token") or "").strip()
         base_url = (ctx.get("base_url") or API_BASE_URL).strip()
         if not base_url or not API_VENDAS_ENDPOINT:
             return None
         headers = {"Content-Type": "application/json"}
+        api_key = (ctx.get("api_key") or "").strip()
+        token = (ctx.get("token") or "").strip()
         if api_key:
             headers["X-API-KEY"] = api_key
         if token:
@@ -765,7 +751,6 @@ class VendasInformativoPage(QFrame):
         return {
             "url": urljoin(base_url.rstrip("/") + "/", API_VENDAS_ENDPOINT.lstrip("/")),
             "headers": headers,
-            "has_auth": bool(api_key or token),
         }
 
     def _ja_existe_venda_no_dia(self, data_iso: str, parceiro_id) -> bool:
@@ -775,10 +760,10 @@ class VendasInformativoPage(QFrame):
                 return True
         return False
 
-    def _buscar_vendas_api(self, mes: int | None = None, ano: int | None = None) -> list[dict] | None:
+    def _buscar_vendas_api(self, mes: int | None = None, ano: int | None = None) -> tuple[list[dict], str | None]:
         cfg = self._headers_api()
         if not cfg:
-            return None
+            return [], "API não configurada."
         params = {}
         parceiro_id = self._parceiro_atual.get("id")
         if parceiro_id is not None:
@@ -790,7 +775,7 @@ class VendasInformativoPage(QFrame):
         try:
             resp = requests.get(cfg["url"], headers=cfg["headers"], params=params, timeout=5)
             if resp.status_code != 200:
-                return None
+                return [], f"HTTP {resp.status_code}"
             payload = resp.json()
             if isinstance(payload, dict):
                 brutos = payload.get("resultados") or payload.get("results") or []
@@ -798,14 +783,14 @@ class VendasInformativoPage(QFrame):
                 brutos = payload
             else:
                 brutos = []
-            return [_normalizar_registro_venda(item) for item in brutos if isinstance(item, dict)]
-        except Exception:
-            return None
+            return [_normalizar_registro_venda(item) for item in brutos if isinstance(item, dict)], None
+        except Exception as exc:
+            return [], str(exc)
 
     def _enviar_venda_api(self, registro: dict) -> tuple[bool, str]:
         cfg = self._headers_api()
-        if not cfg or not cfg["has_auth"]:
-            return False, "sem_api"
+        if not cfg:
+            return False, "API não configurada."
         try:
             resp = requests.post(cfg["url"], headers=cfg["headers"], json=registro, timeout=6)
             if resp.status_code in (200, 201):
@@ -829,21 +814,28 @@ class VendasInformativoPage(QFrame):
             return False, str(exc)
 
     def _abrir_dialog_venda_diaria(self):
+        parceiro_id = self._parceiro_atual.get("id")
+        if parceiro_id is None:
+            QMessageBox.warning(
+                self,
+                "Parceiro não identificado",
+                "Não foi possível identificar a loja/parceiro para registrar a venda na API.",
+            )
+            return
+
         dialog = InformarVendaDialog(self)
         if dialog.exec() != QDialog.Accepted:
             return
 
-        parceiro_id = self._parceiro_atual.get("id")
         registro = _normalizar_registro_venda({
             **dialog.obter_dados(),
             "parceiro_id": parceiro_id,
             "loja": self._parceiro_atual.get("nome", ""),
         })
 
-        # Garante visão atualizada antes de checar duplicidade
-        remotos = self._buscar_vendas_api(mes=registro["mes"], ano=registro["ano"])
-        if remotos is not None:
-            self._mesclar_registros(remotos)
+        remotos, erro = self._buscar_vendas_api(mes=registro["mes"], ano=registro["ano"])
+        if erro is None:
+            self._registros = remotos
 
         if self._ja_existe_venda_no_dia(registro["data"], parceiro_id):
             QMessageBox.warning(
@@ -861,10 +853,10 @@ class VendasInformativoPage(QFrame):
                 "Lançamento duplicado",
                 f"O servidor recusou o lançamento: já existe venda registrada para {registro['data_formatada']}.",
             )
-            self.carregar_historico(sincronizar_api=True)
+            self.carregar_historico()
             return
 
-        if not ok_api and motivo != "sem_api":
+        if not ok_api:
             QMessageBox.warning(
                 self,
                 "Falha ao cadastrar na API",
@@ -872,72 +864,45 @@ class VendasInformativoPage(QFrame):
             )
             return
 
-        self._mesclar_registros([registro])
-        _salvar_vendas_locais(self._registros)
-
         ano_reg = registro["ano"]
         if self.combo_ano.findData(ano_reg) == -1:
             self.combo_ano.insertItem(0, str(ano_reg), ano_reg)
+
+        self.combo_ano.blockSignals(True)
+        self.combo_mes.blockSignals(True)
         idx_ano = self.combo_ano.findData(ano_reg)
         if idx_ano != -1:
             self.combo_ano.setCurrentIndex(idx_ano)
         idx_mes = self.combo_mes.findData(registro["mes"])
         if idx_mes != -1:
             self.combo_mes.setCurrentIndex(idx_mes)
+        self.combo_ano.blockSignals(False)
+        self.combo_mes.blockSignals(False)
 
         self.historico_box.setVisible(True)
-        self._renderizar_historico()
+        self.carregar_historico()
         self.venda_diaria_registrada.emit(registro)
-
-        aviso_extra = "" if ok_api else "\n(Salvo localmente; API indisponível ou sem chave configurada.)"
         QMessageBox.information(
             self,
             "Venda registrada",
-            f"Venda de {formatar_moeda_brl(registro['valor'])} registrada para {registro['data_formatada']}.{aviso_extra}",
+            f"Venda de {formatar_moeda_brl(registro['valor'])} registrada para {registro['data_formatada']}.",
         )
 
-    def _mesclar_registros(self, novos: list[dict]):
-        mapa = {_chave_venda_diaria(r): _normalizar_registro_venda(r) for r in self._registros}
-        for novo in novos:
-            norm = _normalizar_registro_venda(novo)
-            chave = _chave_venda_diaria(norm)
-            existente = mapa.get(chave)
-            if existente is None or norm.get("id") is not None:
-                mapa[chave] = {**(existente or {}), **norm}
-        self._registros = list(mapa.values())
-
     def _alternar_ou_consultar_historico(self):
-        self.carregar_historico(sincronizar_api=True)
+        self.carregar_historico()
         if not self.historico_box.isVisible():
             self.historico_box.setVisible(True)
 
-    def carregar_historico(self, sincronizar_api: bool = False):
-        self._registros = [_normalizar_registro_venda(r) for r in _carregar_vendas_locais()]
-
+    def carregar_historico(self):
+        _limpar_cache_vendas_legado()
         mes_atual = self.combo_mes.currentData() if hasattr(self, "combo_mes") else None
         ano_atual_filtro = self.combo_ano.currentData() if hasattr(self, "combo_ano") else None
-        if sincronizar_api:
-            remotos = self._buscar_vendas_api(mes=mes_atual or None, ano=ano_atual_filtro or None)
-            if remotos is not None:
-                self._mesclar_registros(remotos)
-                _salvar_vendas_locais(self._registros)
 
-        anos = {int(r.get("ano", 0)) for r in self._registros if r.get("ano")}
-        ano_atual = QDate.currentDate().year()
-        anos.update(range(ano_atual + 1, ano_atual - 5, -1))
-        ano_selecionado = self.combo_ano.currentData() if hasattr(self, "combo_ano") else ano_atual
+        remotos, erro = self._buscar_vendas_api(mes=mes_atual or None, ano=ano_atual_filtro or None)
+        self._registros = remotos if erro is None else []
+        self._renderizar_historico(erro_api=erro)
 
-        self.combo_ano.blockSignals(True)
-        self.combo_ano.clear()
-        for ano in sorted(anos, reverse=True):
-            self.combo_ano.addItem(str(ano), ano)
-        idx = self.combo_ano.findData(ano_selecionado)
-        self.combo_ano.setCurrentIndex(idx if idx != -1 else 0)
-        self.combo_ano.blockSignals(False)
-
-        self._renderizar_historico()
-
-    def _renderizar_historico(self):
+    def _renderizar_historico(self, erro_api: str | None = None):
         mes_filtro = self.combo_mes.currentData()
         ano_filtro = self.combo_ano.currentData()
         parceiro_id = self._parceiro_atual.get("id")
@@ -969,9 +934,12 @@ class VendasInformativoPage(QFrame):
             self.tabela_vendas.setItem(row, 2, QTableWidgetItem(formatar_moeda_brl(valor)))
             self.tabela_vendas.setItem(row, 3, QTableWidgetItem(obs_txt))
 
-        self.lbl_total_periodo.setText(
-            f"Total no filtro: {formatar_moeda_brl(total_valor)} ({len(filtrados)} lançamentos)"
-        )
+        if erro_api:
+            self.lbl_total_periodo.setText(f"API indisponível ({erro_api})")
+        else:
+            self.lbl_total_periodo.setText(
+                f"Total no filtro: {formatar_moeda_brl(total_valor)} ({len(filtrados)} lançamentos)"
+            )
 
     def atualizar_dados(self, parceiro: dict):
         self._parceiro_atual = dict(parceiro or {})
@@ -1457,7 +1425,7 @@ class MainWindow(QMainWindow):
                 self._carregar_parceiro_api()
             if key == "vendas_informativo" and hasattr(widget, "atualizar_dados"):
                 widget.atualizar_dados(self.parceiro_info)
-                widget.carregar_historico(sincronizar_api=True)
+                widget.carregar_historico()
             if key == "produtos" and self.api_client is not None and hasattr(widget, "carregar_da_api"):
                 widget.carregar_da_api(silencioso=True)
             elif key == "inventario" and self.api_client is not None and hasattr(widget, "carregar_da_api"):

@@ -853,12 +853,15 @@ class AdminMainWindow(QMainWindow):
         )
         self.papel = str(papel_resolvido).strip().lower() or "gerente"
         self._is_gerente = self.papel in ("gerente", "admin")
+        self._is_conferente = self.papel == "conferente"
+        self._pode_pedidos = self._is_gerente or self._is_conferente
+        self._pode_produtos = self._is_gerente or self._is_conferente
         self._pages: dict[str, QWidget] = {}
         self._navegando = False
         self._encerrando = False
         self._sair_definitivo = False
 
-        titulo_papel = "Gerente" if self._is_gerente else "Conferente"
+        titulo_papel = "Gerente" if self._is_gerente else ("Conferente" if self._is_conferente else self.papel.capitalize())
         self.setWindowTitle(f"Du'sono - Administração ({titulo_papel})")
         self.resize(1100, 700)
         self.setMinimumSize(840, 540)
@@ -912,7 +915,7 @@ class AdminMainWindow(QMainWindow):
         menu_produtos = mb.addMenu("Produtos")
         act_produtos = QAction("Catálogo", self)
         menu_produtos.addAction(act_produtos)
-        menu_produtos.menuAction().setVisible(self._is_gerente)
+        menu_produtos.menuAction().setVisible(self._pode_produtos)
 
         menu_estoques = mb.addMenu("Estoques")
         act_estoques = QAction("Saldos por loja", self)
@@ -959,7 +962,7 @@ class AdminMainWindow(QMainWindow):
             lbl_logo.setPixmap(scaled)
             lbl_logo.setFixedSize(170, 54)
 
-        papel_label = "Gerente" if self._is_gerente else "Conferente"
+        papel_label = "Gerente" if self._is_gerente else ("Conferente" if self._is_conferente else self.papel.capitalize())
         lbl_admin = QLabel(f"<b>Painel Administrativo ({papel_label})</b> — Du'sono Colchões e Estofados")
         lbl_admin.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 15px;")
 
@@ -991,7 +994,7 @@ class AdminMainWindow(QMainWindow):
             self._pages["pedidos"] = AdminPedidosPageExterno(
                 self._ctx,
                 API_PEDIDOS_ENDPOINT,
-                pode_editar=self._is_gerente,
+                pode_editar=self._pode_pedidos,
             )
         else:
             self._pages["pedidos"] = AdminModuloResumoPage("Pedidos", API_PEDIDOS_ENDPOINT, self._ctx)
@@ -1000,7 +1003,7 @@ class AdminMainWindow(QMainWindow):
             self._pages["produtos"] = AdminProdutosPageExterno(
                 self._ctx,
                 API_PRODUTOS_ENDPOINT,
-                pode_editar=self._is_gerente,
+                pode_editar=self._pode_produtos,
             )
         else:
             self._pages["produtos"] = AdminModuloResumoPage("Produtos", API_PRODUTOS_ENDPOINT, self._ctx)
@@ -1009,7 +1012,7 @@ class AdminMainWindow(QMainWindow):
             self._pages["estoques"] = AdminEstoquesPageExterno(
                 self._ctx,
                 API_ESTOQUES_ENDPOINT,
-                pode_editar=self._is_gerente,
+                pode_editar=self._pode_pedidos,
             )
         else:
             self._pages["estoques"] = AdminModuloResumoPage("Estoques", API_ESTOQUES_ENDPOINT, self._ctx)
@@ -1038,8 +1041,11 @@ class AdminMainWindow(QMainWindow):
     def _navigate(self, key: str):
         if self._navegando or self._encerrando:
             return
-        if key in ("parceiros", "vendas", "produtos") and not self._is_gerente:
+        if key in ("parceiros", "vendas") and not self._is_gerente:
             QMessageBox.information(self, "Acesso restrito", "Este módulo é exclusivo para gerentes.")
+            return
+        if key == "produtos" and not self._pode_produtos:
+            QMessageBox.information(self, "Acesso restrito", "Este módulo não está disponível para o seu perfil.")
             return
         page = self._pages.get(key)
         if page is None:

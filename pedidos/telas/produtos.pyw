@@ -143,6 +143,19 @@ def _gerar_html_relatorio_produtos(produtos: list[dict], filtro_resumo: str = ""
             grupos.append((tipo_rotulo.upper(), mapa_grupos[chave]))
         mapa_grupos[chave].append(p)
 
+    max_cod = max((len(str(p.get("codigo") or "")) for p in ordenados), default=6)
+    max_med = max(
+        (len(str(p.get("medida") or p.get("detalhes") or p.get("descricao") or "")) for p in ordenados),
+        default=10,
+    )
+
+    w_cod = 12 if max_cod >= 10 else 10
+    w_linha = 9
+    w_cons = 12
+    w_var = 12
+    w_med = 23 if max_med >= 20 else (19 if max_med >= 14 else 15)
+    w_desc = max(25, 100 - (w_cod + w_linha + w_cons + w_var + w_med))
+
     grupos_html = []
     for tipo_titulo, itens in grupos:
         linhas_tipo = []
@@ -159,32 +172,32 @@ def _gerar_html_relatorio_produtos(produtos: list[dict], filtro_resumo: str = ""
             linhas_tipo.append(
                 f"""
                 <tr>
-                    <td width="11%" style="border:1px solid #000000; padding:3.5px 5px; text-align:center; font-size:9px;">{codigo}</td>
-                    <td width="10%" style="border:1px solid #000000; padding:3.5px 5px; text-align:center; font-size:9px; font-weight:700; background-color:{cor_linha};">{linha}</td>
-                    <td width="34%" style="border:1px solid #000000; padding:3.5px 6px; text-align:left; font-size:9px;">{nome}</td>
-                    <td width="21%" style="border:1px solid #000000; padding:3.5px 5px; text-align:center; font-size:8.5px;">{medida}</td>
-                    <td width="12%" style="border:1px solid #000000; padding:3.5px 6px; text-align:right; font-size:9px;">{_fmt_num_brl(consignado)}</td>
-                    <td width="12%" style="border:1px solid #000000; padding:3.5px 6px; text-align:right; font-size:9px; font-weight:700;">{_fmt_num_brl(varejo)}</td>
+                    <td width="{w_cod}%" style="border:1px solid #000000; padding:3px 4px; text-align:center; font-size:8.5px; white-space:nowrap;">{codigo}</td>
+                    <td width="{w_linha}%" style="border:1px solid #000000; padding:3px 4px; text-align:center; font-size:8.5px; font-weight:700; white-space:nowrap; background-color:{cor_linha};">{linha}</td>
+                    <td width="{w_desc}%" style="border:1px solid #000000; padding:3px 5px; text-align:left; font-size:8.5px; word-wrap:break-word;">{nome}</td>
+                    <td width="{w_med}%" style="border:1px solid #000000; padding:3px 4px; text-align:center; font-size:8px; word-wrap:break-word;">{medida}</td>
+                    <td width="{w_cons}%" style="border:1px solid #000000; padding:3px 5px; text-align:right; font-size:8.5px; white-space:nowrap;">{_fmt_num_brl(consignado)}</td>
+                    <td width="{w_var}%" style="border:1px solid #000000; padding:3px 5px; text-align:right; font-size:8.5px; font-weight:700; white-space:nowrap;">{_fmt_num_brl(varejo)}</td>
                 </tr>
                 """
             )
 
         grupos_html.append(
             f"""
-            <table width="100%" cellspacing="0" cellpadding="2" style="border-collapse:collapse; border:1.5px solid #000000; margin-bottom:10px;">
+            <table width="100%" cellspacing="0" cellpadding="2" style="border-collapse:collapse; table-layout:fixed; border:1.5px solid #000000; margin-bottom:10px;">
                 <thead>
                     <tr>
-                        <td colspan="6" style="border:1px solid #000000; background-color:#E2E8F0; color:#B91C1C; font-weight:800; font-size:9.5px; padding:4px 6px; text-transform:uppercase;">
+                        <td colspan="6" style="border:1px solid #000000; background-color:#E2E8F0; color:#B91C1C; font-weight:800; font-size:9px; padding:4px 6px; text-transform:uppercase;">
                             {html.escape(tipo_titulo)}
                         </td>
                     </tr>
-                    <tr style="background-color:#F1F5F9; font-weight:800; font-size:9px;">
-                        <th width="11%" style="border:1px solid #000000; padding:4px; text-align:center;">CODIGO</th>
-                        <th width="10%" style="border:1px solid #000000; padding:4px; text-align:center;">LINHA</th>
-                        <th width="34%" style="border:1px solid #000000; padding:4px 6px; text-align:center;">DESCRICAO</th>
-                        <th width="21%" style="border:1px solid #000000; padding:4px; text-align:center;">MEDIDA</th>
-                        <th width="12%" style="border:1px solid #000000; padding:4px 5px; text-align:center;">CONSIGNADO</th>
-                        <th width="12%" style="border:1px solid #000000; padding:4px 5px; text-align:center; background-color:#FFFF00;">VAREJO</th>
+                    <tr style="background-color:#F1F5F9; font-weight:800; font-size:8.5px;">
+                        <th width="{w_cod}%" style="border:1px solid #000000; padding:3.5px 4px; text-align:center;">CODIGO</th>
+                        <th width="{w_linha}%" style="border:1px solid #000000; padding:3.5px 4px; text-align:center;">LINHA</th>
+                        <th width="{w_desc}%" style="border:1px solid #000000; padding:3.5px 5px; text-align:center;">DESCRICAO</th>
+                        <th width="{w_med}%" style="border:1px solid #000000; padding:3.5px 4px; text-align:center;">MEDIDA</th>
+                        <th width="{w_cons}%" style="border:1px solid #000000; padding:3.5px 5px; text-align:center;">CONSIGNADO</th>
+                        <th width="{w_var}%" style="border:1px solid #000000; padding:3.5px 5px; text-align:center; background-color:#FFFF00;">VAREJO</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -238,6 +251,7 @@ class ApiProdutosClient:
         self,
         q: str = "",
         categoria: str = "",
+        tipo: str = "",
         ordem: str = "",
         incluir_inativos: bool = False,
     ) -> list[dict]:
@@ -245,6 +259,8 @@ class ApiProdutosClient:
         termo_api = _normalizar_termo_busca_api(q)
         if termo_api:
             params.append(f"q={quote(termo_api)}")
+        if tipo:
+            params.append(f"tipo={quote(tipo.strip())}")
         if incluir_inativos:
             params.append("todos=1")
 
@@ -268,6 +284,13 @@ class ApiProdutosClient:
             resultado = [
                 p for p in resultado
                 if str(p.get("categoria") or "").strip().lower() == cat_lower
+            ]
+
+        if tipo:
+            tipo_lower = tipo.strip().lower()
+            resultado = [
+                p for p in resultado
+                if _normalizar_tipo_nome(p.get("tipo") or p.get("tipo_nome")).lower() == tipo_lower
             ]
 
         if ordem == "Menor preço":
@@ -520,17 +543,27 @@ class ProdutosPage(QFrame):
         termo = self.txt_busca.text().strip() if hasattr(self, "txt_busca") else ""
         termo_api = _normalizar_termo_busca_api(termo)
         cat = self.cmb_categoria.currentText() if hasattr(self, "cmb_categoria") else "Todas"
+        tipo = self.cmb_tipo.currentData() if hasattr(self, "cmb_tipo") else ""
         ordem = self.cmb_ordem.currentText() if hasattr(self, "cmb_ordem") else "Relevância"
         cat_filtro = "" if cat == "Todas" else cat
+        tipo_filtro = _normalizar_tipo_nome(tipo)
         ordem_filtro = "" if ordem == "Relevância" else ordem
 
         try:
             if hasattr(cliente, "listar_produtos"):
-                itens = cliente.listar_produtos(
-                    q=termo_api,
-                    categoria=cat_filtro,
-                    ordem=ordem_filtro,
-                )
+                try:
+                    itens = cliente.listar_produtos(
+                        q=termo_api,
+                        categoria=cat_filtro,
+                        tipo=tipo_filtro,
+                        ordem=ordem_filtro,
+                    )
+                except TypeError:
+                    itens = cliente.listar_produtos(
+                        q=termo_api,
+                        categoria=cat_filtro,
+                        ordem=ordem_filtro,
+                    )
             else:
                 base_url = getattr(cliente, "base_url", API_BASE_URL_PADRAO)
                 api_key = (
@@ -542,6 +575,7 @@ class ProdutosPage(QFrame):
                 itens = http_client.listar_produtos(
                     q=termo_api,
                     categoria=cat_filtro,
+                    tipo=tipo_filtro,
                     ordem=ordem_filtro,
                 )
         except Exception as exc:
@@ -603,6 +637,7 @@ class ProdutosPage(QFrame):
     def set_catalogo(self, catalogo: list[dict]):
         self._catalogo = [self._normalizar_produto(p) for p in catalogo]
         self._pagina_atual = 1
+        self._repopular_tipos()
         self._repopular_categorias()
         self._atualizar_completer()
         self._aplicar_filtros()
@@ -694,6 +729,11 @@ class ProdutosPage(QFrame):
         self.txt_busca.setCompleter(self.completer)
         self.txt_busca.textChanged.connect(self._aplicar_filtros)
 
+        self.cmb_tipo = QComboBox()
+        self.cmb_tipo.setFixedWidth(185)
+        self._repopular_tipos()
+        self.cmb_tipo.currentIndexChanged.connect(self._aplicar_filtros)
+
         self.cmb_categoria = QComboBox()
         self.cmb_categoria.setFixedWidth(150)
         self._repopular_categorias()
@@ -727,6 +767,7 @@ class ProdutosPage(QFrame):
         btn_limpar.clicked.connect(self._limpar_filtros)
 
         bar_layout.addWidget(self.txt_busca, 1)
+        bar_layout.addWidget(self.cmb_tipo)
         bar_layout.addWidget(self.cmb_categoria)
         bar_layout.addWidget(self.cmb_ordem)
         bar_layout.addWidget(btn_imprimir_pdf)
@@ -796,6 +837,9 @@ class ProdutosPage(QFrame):
             caminho += ".pdf"
 
         partes_filtro = []
+        tipo_sel = _normalizar_tipo_nome(self.cmb_tipo.currentData())
+        if tipo_sel:
+            partes_filtro.append(f"Tipo {tipo_sel}")
         cat_sel = self.cmb_categoria.currentText()
         if cat_sel and cat_sel != "Todas":
             partes_filtro.append(f"Linha {cat_sel}")
@@ -856,6 +900,27 @@ class ProdutosPage(QFrame):
         self.btn_pagina_anterior.setEnabled(self._pagina_atual > 1)
         self.btn_pagina_proxima.setEnabled(self._pagina_atual < total)
 
+    def _repopular_tipos(self):
+        atual = _normalizar_tipo_nome(self.cmb_tipo.currentData()) if hasattr(self, "cmb_tipo") else ""
+        tipos = sorted(
+            {
+                _normalizar_tipo_nome(p.get("tipo") or p.get("tipo_nome"))
+                for p in self._catalogo
+                if _normalizar_tipo_nome(p.get("tipo") or p.get("tipo_nome"))
+            },
+            key=lambda s: s.upper(),
+        )
+        self.cmb_tipo.blockSignals(True)
+        self.cmb_tipo.clear()
+        self.cmb_tipo.addItem("Todos os tipos", "")
+        for nome in tipos:
+            self.cmb_tipo.addItem(nome, nome)
+        if atual:
+            idx = self.cmb_tipo.findData(atual)
+            if idx >= 0:
+                self.cmb_tipo.setCurrentIndex(idx)
+        self.cmb_tipo.blockSignals(False)
+
     def _repopular_categorias(self):
         atual = self.cmb_categoria.currentText() if hasattr(self, "cmb_categoria") else "Todas"
         categorias = sorted({p.get("categoria", "Geral") for p in self._catalogo})
@@ -878,21 +943,26 @@ class ProdutosPage(QFrame):
 
     def _limpar_filtros(self):
         self.txt_busca.clear()
+        self.cmb_tipo.setCurrentIndex(0)
         self.cmb_categoria.setCurrentIndex(0)
         self.cmb_ordem.setCurrentIndex(0)
 
     def _aplicar_filtros(self):
         termo = self.txt_busca.text().strip().lower().replace(" - ", " ")
         tokens = [t for t in termo.split() if t]
+        tipo_sel = _normalizar_tipo_nome(self.cmb_tipo.currentData()).lower()
         cat = self.cmb_categoria.currentText()
         ordem = self.cmb_ordem.currentText()
 
         itens = []
         for p in self._catalogo:
+            tipo_prod = _normalizar_tipo_nome(p.get("tipo") or p.get("tipo_nome"))
+            if tipo_sel and tipo_prod.lower() != tipo_sel:
+                continue
             if cat != "Todas" and p.get("categoria", "Geral") != cat:
                 continue
             if tokens:
-                alvo = f"{p.get('codigo', '')} {p.get('descricao', '')} {p.get('tipo', '')} {p.get('categoria', '')}".lower()
+                alvo = f"{p.get('codigo', '')} {p.get('descricao', '')} {tipo_prod} {p.get('categoria', '')}".lower()
                 if not all(tok in alvo for tok in tokens):
                     continue
             itens.append(p)

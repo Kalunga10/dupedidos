@@ -215,6 +215,20 @@ elif IS_RENDER:
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 
+# ==================== SESSÃO E COOKIES ====================
+# Mata o cookie de sessão ao fechar o navegador
+SESSION_EXPIRE_AT_BROWSER_CLOSE = True
+
+# Tempo máximo de inatividade em segundos (1800 = 30 min)
+SESSION_COOKIE_AGE = 1800
+SESSION_SAVE_EVERY_REQUEST = True
+
+# Segurança dos cookies (HTTPS automático no Render)
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SECURE = IS_RENDER
+CSRF_COOKIE_SECURE = IS_RENDER
+
+
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
@@ -235,6 +249,7 @@ REST_FRAMEWORK = {
 
 # CORS (permite acesso pelo admin.html / login.html, inclusive via file://)
 CORS_ALLOW_ALL_ORIGINS = True
+CORS_ALLOW_CREDENTIALS = True
 CORS_ALLOW_HEADERS = [
     'accept',
     'accept-encoding',

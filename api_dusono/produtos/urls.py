@@ -15,5 +15,5 @@ urlpatterns = [
     path("produtos/tipos/<int:tipo_id>", tipo_produto_detail_view, name="tipo-produto-detalhe"),
 ]
 
-if settings.DEBUG:
+if settings.DEBUG and str(settings.MEDIA_URL).startswith("/"):
     urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

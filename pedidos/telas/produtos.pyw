@@ -10,32 +10,35 @@ from urllib.parse import quote, urljoin
 from urllib.request import Request, urlopen
 
 from PySide6.QtCore import QMarginsF, Qt, Signal, QStringListModel
-from PySide6.QtGui import QCursor, QPageLayout, QPageSize, QPixmap, QTextDocument
+from PySide6.QtGui import QColor, QCursor, QPageLayout, QPageSize, QPixmap, QTextDocument
 from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QComboBox,
     QPushButton, QFrame, QScrollArea, QCompleter, QGridLayout, QDialog,
-    QDialogButtonBox, QSizePolicy, QMessageBox, QFileDialog
+    QDialogButtonBox, QMessageBox, QFileDialog
 )
 
-# --- PALETA ALINHADA AO principal.pyw / novo_pedido.pyw ---
+# --- PALETA ALINHADA AO admin_produtos.pyw / principal.pyw ---
 COLOR_PRIMARY = "#1B2380"
 COLOR_PRIMARY_HOVER = "#141A63"
 COLOR_PRIMARY_LIGHT = "#E8EAF6"
+COLOR_BG_SOFT = "#F1F5F9"
 COLOR_TEXT = "#1E293B"
 COLOR_TEXT_MUTED = "#64748B"
 COLOR_BG = "#F4F6FA"
 COLOR_WHITE = "#FFFFFF"
-COLOR_BORDER = "#CBD5E1"
-COLOR_SUCCESS_BG = "#DCFCE7"
-COLOR_SUCCESS_FG = "#166534"
+COLOR_BORDER = "#E2E8F0"
+COLOR_GREEN = "#00A650"
 
 API_BASE_URL_PADRAO = "http://127.0.0.1:8000"
 CACHE_IMAGENS_DIR = Path(__file__).resolve().parent / ".cache_imagens_produtos"
 
-COLUNAS_GRADE = 4
-LINHAS_POR_PAGINA = 5
-ITENS_POR_PAGINA = COLUNAS_GRADE * LINHAS_POR_PAGINA  # 20 produtos por página
+COLUNAS_GRID = 5
+LINHAS_POR_PAGINA = 4
+ITENS_POR_PAGINA = COLUNAS_GRID * LINHAS_POR_PAGINA  # 20 produtos por página
+
+_PIXMAP_CACHE: dict[tuple[str, int, int], QPixmap] = {}
+_FALHA_IMAGENS: set[str] = set()
 
 
 def _parse_preco(item: dict) -> float:
@@ -58,17 +61,15 @@ def _normalizar_termo_busca_api(termo: str) -> str:
     if " - " in texto:
         codigo, nome = texto.split(" - ", 1)
         codigo = codigo.strip()
-        if codigo:
-            return codigo
-        return nome.strip()
+        return codigo or nome.strip()
     return texto
 
 
 def _normalizar_categoria(valor: str | None) -> str:
     limpo = str(valor or "").strip().upper()
-    if limpo == "BROZE":
+    if limpo in ("BROZE", "BRONZE"):
         return "BRONZE"
-    if limpo in ("OURO", "PRATA", "BRONZE"):
+    if limpo in ("OURO", "PRATA"):
         return limpo
     return "PRATA"
 
@@ -102,6 +103,26 @@ def _resolver_logo_path() -> Path | None:
             cand = (root / rel).resolve()
             if cand.exists():
                 return cand
+    return None
+
+
+def _resolver_placeholder_pixmap() -> QPixmap | None:
+    base_dir = Path(__file__).resolve().parent
+    candidatos = (
+        "../img/sem_imagem.png",
+        "../img/sem_imagem.jpg",
+        "../img/sem_imagem.jpeg",
+        "img/sem_imagem.png",
+        "img/sem_imagem.jpg",
+        "img/sem_imagem.jpeg",
+    )
+    for rel in candidatos:
+        for root in (base_dir, base_dir.parent, Path.cwd()):
+            cand = (root / rel).resolve()
+            if cand.exists():
+                pm = QPixmap(str(cand))
+                if not pm.isNull():
+                    return pm
     return None
 
 
@@ -143,19 +164,6 @@ def _gerar_html_relatorio_produtos(produtos: list[dict], filtro_resumo: str = ""
             grupos.append((tipo_rotulo.upper(), mapa_grupos[chave]))
         mapa_grupos[chave].append(p)
 
-    max_cod = max((len(str(p.get("codigo") or "")) for p in ordenados), default=6)
-    max_med = max(
-        (len(str(p.get("medida") or p.get("detalhes") or p.get("descricao") or "")) for p in ordenados),
-        default=10,
-    )
-
-    w_cod = 12 if max_cod >= 10 else 10
-    w_linha = 9
-    w_cons = 12
-    w_var = 12
-    w_med = 23 if max_med >= 20 else (19 if max_med >= 14 else 15)
-    w_desc = max(25, 100 - (w_cod + w_linha + w_cons + w_var + w_med))
-
     grupos_html = []
     for tipo_titulo, itens in grupos:
         linhas_tipo = []
@@ -165,39 +173,38 @@ def _gerar_html_relatorio_produtos(produtos: list[dict], filtro_resumo: str = ""
             cor_linha = _cor_linha_pdf(linha)
             nome = html.escape(str(p.get("descricao") or p.get("nome") or ""))
             medida = html.escape(str(p.get("medida") or p.get("detalhes") or "—"))
-
             consignado = _parse_preco(p)
             varejo = round(consignado * 1.5, 2)
 
             linhas_tipo.append(
                 f"""
                 <tr>
-                    <td width="{w_cod}%" style="border:1px solid #000000; padding:3px 4px; text-align:center; font-size:8.5px; white-space:nowrap;">{codigo}</td>
-                    <td width="{w_linha}%" style="border:1px solid #000000; padding:3px 4px; text-align:center; font-size:8.5px; font-weight:700; white-space:nowrap; background-color:{cor_linha};">{linha}</td>
-                    <td width="{w_desc}%" style="border:1px solid #000000; padding:3px 5px; text-align:left; font-size:8.5px; word-wrap:break-word;">{nome}</td>
-                    <td width="{w_med}%" style="border:1px solid #000000; padding:3px 4px; text-align:center; font-size:8px; word-wrap:break-word;">{medida}</td>
-                    <td width="{w_cons}%" style="border:1px solid #000000; padding:3px 5px; text-align:right; font-size:8.5px; white-space:nowrap;">{_fmt_num_brl(consignado)}</td>
-                    <td width="{w_var}%" style="border:1px solid #000000; padding:3px 5px; text-align:right; font-size:8.5px; font-weight:700; white-space:nowrap;">{_fmt_num_brl(varejo)}</td>
+                    <td width="11%" style="border:1px solid #000000; padding:3.5px 5px; text-align:center; font-size:9px;">{codigo}</td>
+                    <td width="10%" style="border:1px solid #000000; padding:3.5px 5px; text-align:center; font-size:9px; font-weight:700; background-color:{cor_linha};">{linha}</td>
+                    <td width="34%" style="border:1px solid #000000; padding:3.5px 6px; text-align:left; font-size:9px;">{nome}</td>
+                    <td width="21%" style="border:1px solid #000000; padding:3.5px 5px; text-align:center; font-size:8.5px;">{medida}</td>
+                    <td width="12%" style="border:1px solid #000000; padding:3.5px 6px; text-align:right; font-size:9px;">{_fmt_num_brl(consignado)}</td>
+                    <td width="12%" style="border:1px solid #000000; padding:3.5px 6px; text-align:right; font-size:9px; font-weight:700;">{_fmt_num_brl(varejo)}</td>
                 </tr>
                 """
             )
 
         grupos_html.append(
             f"""
-            <table width="100%" cellspacing="0" cellpadding="2" style="border-collapse:collapse; table-layout:fixed; border:1.5px solid #000000; margin-bottom:10px;">
+            <table width="100%" cellspacing="0" cellpadding="2" style="border-collapse:collapse; border:1.5px solid #000000; margin-bottom:10px;">
                 <thead>
                     <tr>
-                        <td colspan="6" style="border:1px solid #000000; background-color:#E2E8F0; color:#B91C1C; font-weight:800; font-size:9px; padding:4px 6px; text-transform:uppercase;">
+                        <td colspan="6" style="border:1px solid #000000; background-color:#E2E8F0; color:#B91C1C; font-weight:800; font-size:9.5px; padding:4px 6px; text-transform:uppercase;">
                             {html.escape(tipo_titulo)}
                         </td>
                     </tr>
-                    <tr style="background-color:#F1F5F9; font-weight:800; font-size:8.5px;">
-                        <th width="{w_cod}%" style="border:1px solid #000000; padding:3.5px 4px; text-align:center;">CODIGO</th>
-                        <th width="{w_linha}%" style="border:1px solid #000000; padding:3.5px 4px; text-align:center;">LINHA</th>
-                        <th width="{w_desc}%" style="border:1px solid #000000; padding:3.5px 5px; text-align:center;">DESCRICAO</th>
-                        <th width="{w_med}%" style="border:1px solid #000000; padding:3.5px 4px; text-align:center;">MEDIDA</th>
-                        <th width="{w_cons}%" style="border:1px solid #000000; padding:3.5px 5px; text-align:center;">CONSIGNADO</th>
-                        <th width="{w_var}%" style="border:1px solid #000000; padding:3.5px 5px; text-align:center; background-color:#FFFF00;">VAREJO</th>
+                    <tr style="background-color:#F1F5F9; font-weight:800; font-size:9px;">
+                        <th width="11%" style="border:1px solid #000000; padding:4px; text-align:center;">CODIGO</th>
+                        <th width="10%" style="border:1px solid #000000; padding:4px; text-align:center;">LINHA</th>
+                        <th width="34%" style="border:1px solid #000000; padding:4px 6px; text-align:center;">DESCRICAO</th>
+                        <th width="21%" style="border:1px solid #000000; padding:4px; text-align:center;">MEDIDA</th>
+                        <th width="12%" style="border:1px solid #000000; padding:4px 5px; text-align:center;">CONSIGNADO</th>
+                        <th width="12%" style="border:1px solid #000000; padding:4px 5px; text-align:center; background-color:#FFFF00;">VAREJO</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -211,15 +218,11 @@ def _gerar_html_relatorio_produtos(produtos: list[dict], filtro_resumo: str = ""
 
     return f"""
     <html>
-    <head>
-        <meta charset="utf-8" />
-    </head>
+    <head><meta charset="utf-8" /></head>
     <body style="font-family: Arial, Helvetica, sans-serif; color:#000000; margin:0; padding:0;">
         <table width="100%" cellspacing="0" cellpadding="5" style="border-collapse:collapse; border:1.5px solid #000000; margin-bottom:8px;">
             <tr>
-                <td width="30%" valign="middle" style="padding:8px 10px; border-right:1px solid #000000;">
-                    {logo_html}
-                </td>
+                <td width="30%" valign="middle" style="padding:8px 10px; border-right:1px solid #000000;">{logo_html}</td>
                 <td width="70%" valign="middle" style="padding:8px 10px; font-size:10px;">
                     <div style="color:#B91C1C; font-weight:800; font-size:11px; margin-bottom:4px;">
                         TABELA GERAL DE PRODUTOS — DU'SONO
@@ -242,9 +245,16 @@ def _gerar_html_relatorio_produtos(produtos: list[dict], filtro_resumo: str = ""
 class ApiProdutosClient:
     """Cliente HTTP para /api/v1/produtos do backend Django."""
 
-    def __init__(self, base_url: str = API_BASE_URL_PADRAO, api_key: str = "", timeout: int = 10):
+    def __init__(
+        self,
+        base_url: str = API_BASE_URL_PADRAO,
+        api_key: str = "",
+        token: str = "",
+        timeout: int = 8,
+    ):
         self.base_url = (base_url or API_BASE_URL_PADRAO).rstrip("/")
         self.api_key = (api_key or "").strip()
+        self.token = (token or "").strip()
         self.timeout = timeout
 
     def listar_produtos(
@@ -271,19 +281,21 @@ class ApiProdutosClient:
         headers = {"Accept": "application/json"}
         if self.api_key:
             headers["X-API-KEY"] = self.api_key
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
 
         req = Request(url, headers=headers, method="GET")
         with urlopen(req, timeout=self.timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
 
         itens = payload.get("produtos", payload if isinstance(payload, list) else [])
-        resultado = [self._anexar_url_absoluta(item) for item in itens]
+        resultado = [self._anexar_url_absoluta(item) for item in itens if isinstance(item, dict)]
 
         if categoria:
-            cat_lower = categoria.strip().lower()
+            cat_norm = _normalizar_categoria(categoria)
             resultado = [
                 p for p in resultado
-                if str(p.get("categoria") or "").strip().lower() == cat_lower
+                if _normalizar_categoria(p.get("categoria")) == cat_norm
             ]
 
         if tipo:
@@ -294,9 +306,9 @@ class ApiProdutosClient:
             ]
 
         if ordem == "Menor preço":
-            resultado.sort(key=lambda x: _parse_preco(x))
+            resultado.sort(key=_parse_preco)
         elif ordem == "Maior preço":
-            resultado.sort(key=lambda x: _parse_preco(x), reverse=True)
+            resultado.sort(key=_parse_preco, reverse=True)
         elif ordem == "Nome (A–Z)":
             resultado.sort(key=lambda x: str(x.get("nome") or x.get("descricao") or "").lower())
 
@@ -315,11 +327,12 @@ def formatar_moeda_brl(valor: float) -> str:
 
 
 def resolver_imagem_produto(origem: str) -> Path | None:
-    """Resolve imagem local ou baixa/cacheia URL de mídia vinda do Django."""
     if not origem:
         return None
-
     texto = origem.strip()
+    if texto in _FALHA_IMAGENS:
+        return None
+
     if texto.startswith(("http://", "https://")):
         CACHE_IMAGENS_DIR.mkdir(parents=True, exist_ok=True)
         ext = Path(texto.split("?", 1)[0]).suffix.lower()
@@ -331,13 +344,15 @@ def resolver_imagem_produto(origem: str) -> Path | None:
             return destino
         try:
             req = Request(texto, headers={"User-Agent": "DuSonoDesktop/1.0"})
-            with urlopen(req, timeout=8) as resp:
+            with urlopen(req, timeout=2.5) as resp:
                 dados = resp.read()
             if dados:
                 destino.write_bytes(dados)
                 return destino
         except Exception:
+            _FALHA_IMAGENS.add(texto)
             return None
+        _FALHA_IMAGENS.add(texto)
         return None
 
     caminho_direto = Path(texto)
@@ -356,8 +371,40 @@ def resolver_imagem_produto(origem: str) -> Path | None:
     return None
 
 
+def _obter_pixmap_cacheado(origem: str, largura: int, altura: int) -> QPixmap:
+    chave = ((origem or "").strip(), largura, altura)
+    cached = _PIXMAP_CACHE.get(chave)
+    if cached is not None and not cached.isNull():
+        return cached
+
+    if origem:
+        img_path = resolver_imagem_produto(origem)
+        if img_path:
+            pix = QPixmap(str(img_path))
+            if not pix.isNull():
+                escalado = pix.scaled(largura, altura, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                _PIXMAP_CACHE[chave] = escalado
+                return escalado
+
+    chave_ph = ("__PLACEHOLDER__", largura, altura)
+    ph_cached = _PIXMAP_CACHE.get(chave_ph)
+    if ph_cached is not None and not ph_cached.isNull():
+        return ph_cached
+
+    ph = _resolver_placeholder_pixmap()
+    if ph is not None:
+        escalado = ph.scaled(largura, altura, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        _PIXMAP_CACHE[chave_ph] = escalado
+        return escalado
+
+    vazio = QPixmap(largura, altura)
+    vazio.fill(QColor(COLOR_BG_SOFT))
+    _PIXMAP_CACHE[chave_ph] = vazio
+    return vazio
+
+
 class DetalheProdutoDialog(QDialog):
-    """Modal rápido estilo ficha técnica do Mercado Livre."""
+    """Modal rápido estilo ficha técnica."""
 
     def __init__(self, produto: dict, parent=None):
         super().__init__(parent)
@@ -371,17 +418,12 @@ class DetalheProdutoDialog(QDialog):
         lbl_img = QLabel()
         lbl_img.setAlignment(Qt.AlignCenter)
         lbl_img.setFixedHeight(150)
-        img_path = resolver_imagem_produto(produto.get("imagem_url") or produto.get("imagem", ""))
-        pix = QPixmap(str(img_path)) if img_path else QPixmap()
-        if not pix.isNull():
-            lbl_img.setPixmap(pix.scaled(280, 145, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        else:
-            lbl_img.setText(produto["codigo"])
-            lbl_img.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 15px; font-weight: 800;")
+        origem_img = produto.get("imagem_url") or produto.get("imagem", "")
+        lbl_img.setPixmap(_obter_pixmap_cacheado(origem_img, 280, 145))
         layout.addWidget(lbl_img)
 
         tipo_txt = _normalizar_tipo_nome(produto.get("tipo") or produto.get("tipo_nome"))
-        meta_parts = [produto.get("categoria", "Geral").upper()]
+        meta_parts = [_normalizar_categoria(produto.get("categoria")).capitalize()]
         if tipo_txt:
             meta_parts.append(tipo_txt)
         meta_parts.append(produto.get("estoque_texto", "Sob consulta"))
@@ -420,7 +462,7 @@ class DetalheProdutoDialog(QDialog):
 
 
 class ProdutoCard(QFrame):
-    """Card de produto em grade estilo vitrine Mercado Livre."""
+    """Card visual alinhado ao admin_produtos.pyw (290px, clique abre detalhes)."""
 
     detalhes_clicked = Signal(dict)
 
@@ -428,74 +470,82 @@ class ProdutoCard(QFrame):
         super().__init__(parent)
         self.produto = produto
         self.setObjectName("produtoCard")
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setCursor(QCursor(Qt.PointingHandCursor))
+        self.setFixedHeight(290)
         self._build_ui()
 
     def _build_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(8)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(6)
 
-        img_box = QFrame()
-        img_box.setObjectName("imgBox")
-        img_box.setFixedHeight(130)
-        img_layout = QVBoxLayout(img_box)
-        img_layout.setContentsMargins(8, 8, 8, 8)
+        img_box = QLabel()
+        img_box.setFixedHeight(145)
+        img_box.setAlignment(Qt.AlignCenter)
+        img_box.setStyleSheet(f"background-color: {COLOR_BG_SOFT}; border-radius: 6px; border: none;")
+        origem_img = self.produto.get("imagem_url") or self.produto.get("imagem", "")
+        img_box.setPixmap(_obter_pixmap_cacheado(origem_img, 160, 138))
+        lay.addWidget(img_box)
 
-        lbl_img = QLabel()
-        lbl_img.setAlignment(Qt.AlignCenter)
-        img_path = resolver_imagem_produto(self.produto.get("imagem_url") or self.produto.get("imagem", ""))
-        pix = QPixmap(str(img_path)) if img_path else QPixmap()
-        if not pix.isNull():
-            lbl_img.setPixmap(pix.scaled(190, 110, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        row_meta = QHBoxLayout()
+        row_meta.setSpacing(4)
+        lbl_sku = QLabel(str(self.produto.get("codigo") or "—"))
+        lbl_sku.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 10px; font-weight: 700; border: none;")
+
+        ativo = bool(self.produto.get("ativo", True))
+        lbl_status = QLabel("ATIVO" if ativo else "INATIVO")
+        if ativo:
+            lbl_status.setStyleSheet(
+                "background-color: #DCFCE7; color: #15803D; font-size: 9px; "
+                "font-weight: 800; padding: 2px 6px; border-radius: 4px; border: none;"
+            )
         else:
-            lbl_img.setText(self.produto["codigo"])
-            lbl_img.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 13px; font-weight: 800;")
-        img_layout.addWidget(lbl_img)
-        layout.addWidget(img_box)
-
-        estoque_qtd = int(self.produto.get("estoque_qtd", 0))
-        estoque_texto = self.produto.get("estoque_texto") or (
-            f"Estoque: {estoque_qtd} un." if estoque_qtd > 0 else "Sem estoque"
-        )
-        pronta = estoque_qtd > 0
-        lbl_badge = QLabel(estoque_texto)
-        lbl_badge.setFixedHeight(22)
-        lbl_badge.setStyleSheet(
-            f"background-color: {COLOR_SUCCESS_BG if pronta else COLOR_PRIMARY_LIGHT}; "
-            f"color: {COLOR_SUCCESS_FG if pronta else COLOR_PRIMARY}; "
-            f"border-radius: 6px; padding: 2px 8px; font-size: 10px; font-weight: 700;"
-        )
-        layout.addWidget(lbl_badge, 0, Qt.AlignLeft)
+            lbl_status.setStyleSheet(
+                "background-color: #FEE2E2; color: #B91C1C; font-size: 9px; "
+                "font-weight: 800; padding: 2px 6px; border-radius: 4px; border: none;"
+            )
+        row_meta.addWidget(lbl_sku)
+        row_meta.addStretch()
+        row_meta.addWidget(lbl_status)
+        lay.addLayout(row_meta)
 
         lbl_preco = QLabel(formatar_moeda_brl(float(self.produto.get("preco", 0.0))))
-        lbl_preco.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 19px; font-weight: 800;")
-        layout.addWidget(lbl_preco)
+        lbl_preco.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 17px; font-weight: 800; border: none;")
+        lay.addWidget(lbl_preco)
 
-        lbl_cod = QLabel(self.produto["codigo"])
-        lbl_cod.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 11px; font-weight: 700;")
-        layout.addWidget(lbl_cod)
+        lbl_nome = QLabel(str(self.produto.get("descricao") or "Sem nome"))
+        lbl_nome.setWordWrap(True)
+        lbl_nome.setMaximumHeight(34)
+        lbl_nome.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 12px; font-weight: 500; border: none;")
+        lay.addWidget(lbl_nome)
 
-        lbl_desc = QLabel(self.produto["descricao"])
-        lbl_desc.setWordWrap(True)
-        lbl_desc.setMinimumHeight(38)
-        lbl_desc.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 12px; font-weight: 600;")
-        layout.addWidget(lbl_desc)
+        lay.addStretch()
 
-        acoes = QHBoxLayout()
-        acoes.setSpacing(8)
+        row_foot = QHBoxLayout()
+        estoque = int(self.produto.get("estoque_qtd") or 0)
+        cor_est = COLOR_GREEN if estoque > 0 else "#B91C1C"
+        txt_est = f"Estoque: {estoque}" if estoque > 0 else "Sem estoque"
+        lbl_est = QLabel(txt_est)
+        lbl_est.setStyleSheet(f"color: {cor_est}; font-size: 11px; font-weight: 700; border: none;")
 
-        btn_det = QPushButton("Detalhes")
-        btn_det.setObjectName("btnSecondary")
-        btn_det.setCursor(QCursor(Qt.PointingHandCursor))
-        btn_det.clicked.connect(lambda: self.detalhes_clicked.emit(self.produto))
+        tipo_txt = _normalizar_tipo_nome(self.produto.get("tipo") or self.produto.get("tipo_nome"))
+        cat = _normalizar_categoria(self.produto.get("categoria")).capitalize()
+        lbl_cat = QLabel(f"{tipo_txt} • {cat}" if tipo_txt else cat)
+        lbl_cat.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 10px; border: none;")
 
-        acoes.addWidget(btn_det, 1)
-        layout.addLayout(acoes)
+        row_foot.addWidget(lbl_est)
+        row_foot.addStretch()
+        row_foot.addWidget(lbl_cat)
+        lay.addLayout(row_foot)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.detalhes_clicked.emit(self.produto)
+        super().mousePressEvent(event)
 
 
 class ProdutosPage(QFrame):
-    """Vitrine de produtos conectada ao banco via API Django com paginação 4x5 (20/página)."""
+    """Vitrine de produtos (5x4 = 20 por página) alinhada visualmente ao admin_produtos.pyw."""
 
     catalogo_atualizado = Signal(list)
 
@@ -505,12 +555,17 @@ class ProdutosPage(QFrame):
         api_client=None,
         api_base_url: str = API_BASE_URL_PADRAO,
         api_key: str = "",
+        token: str = "",
         auto_carregar: bool = True,
         parent=None,
     ):
         super().__init__(parent)
         self.setObjectName("card")
-        self.api_client = api_client or ApiProdutosClient(base_url=api_base_url, api_key=api_key)
+        self.api_client = api_client or ApiProdutosClient(
+            base_url=api_base_url,
+            api_key=api_key,
+            token=token,
+        )
         self._usando_fallback_api = False
         self._catalogo: list[dict] = [self._normalizar_produto(p) for p in (catalogo or [])]
         self._filtrados: list[dict] = list(self._catalogo)
@@ -525,8 +580,8 @@ class ProdutosPage(QFrame):
         if self.api_client is not None and auto_carregar:
             self.carregar_da_api(silencioso=True)
 
-    def configurar_api(self, base_url: str, api_key: str, auto_carregar: bool = True):
-        self.api_client = ApiProdutosClient(base_url=base_url, api_key=api_key)
+    def configurar_api(self, base_url: str, api_key: str, token: str = "", auto_carregar: bool = True):
+        self.api_client = ApiProdutosClient(base_url=base_url, api_key=api_key, token=token)
         if auto_carregar:
             self.carregar_da_api(silencioso=True)
 
@@ -540,44 +595,15 @@ class ProdutosPage(QFrame):
         if cliente is None:
             return False
 
-        termo = self.txt_busca.text().strip() if hasattr(self, "txt_busca") else ""
-        termo_api = _normalizar_termo_busca_api(termo)
-        cat = self.cmb_categoria.currentText() if hasattr(self, "cmb_categoria") else "Todas"
-        tipo = self.cmb_tipo.currentData() if hasattr(self, "cmb_tipo") else ""
-        ordem = self.cmb_ordem.currentText() if hasattr(self, "cmb_ordem") else "Relevância"
-        cat_filtro = "" if cat == "Todas" else cat
-        tipo_filtro = _normalizar_tipo_nome(tipo)
-        ordem_filtro = "" if ordem == "Relevância" else ordem
-
         try:
             if hasattr(cliente, "listar_produtos"):
-                try:
-                    itens = cliente.listar_produtos(
-                        q=termo_api,
-                        categoria=cat_filtro,
-                        tipo=tipo_filtro,
-                        ordem=ordem_filtro,
-                    )
-                except TypeError:
-                    itens = cliente.listar_produtos(
-                        q=termo_api,
-                        categoria=cat_filtro,
-                        ordem=ordem_filtro,
-                    )
+                itens = cliente.listar_produtos()
             else:
                 base_url = getattr(cliente, "base_url", API_BASE_URL_PADRAO)
-                api_key = (
-                    getattr(cliente, "api_key", "")
-                    or getattr(cliente, "x_api_key", "")
-                    or ""
-                )
-                http_client = ApiProdutosClient(base_url=base_url, api_key=api_key)
-                itens = http_client.listar_produtos(
-                    q=termo_api,
-                    categoria=cat_filtro,
-                    tipo=tipo_filtro,
-                    ordem=ordem_filtro,
-                )
+                api_key = getattr(cliente, "api_key", "") or getattr(cliente, "x_api_key", "") or ""
+                token = getattr(cliente, "token", "") or ""
+                http_client = ApiProdutosClient(base_url=base_url, api_key=api_key, token=token)
+                itens = http_client.listar_produtos()
         except Exception as exc:
             self._usando_fallback_api = True
             self._atualizar_rotulo_resultados()
@@ -589,7 +615,7 @@ class ProdutosPage(QFrame):
                 )
             return False
 
-        normalizados = [self._normalizar_produto(item) for item in (itens or [])]
+        normalizados = [self._normalizar_produto(item) for item in (itens or []) if isinstance(item, dict)]
         self._usando_fallback_api = False
         self.set_catalogo(normalizados)
         self.catalogo_atualizado.emit(list(self._catalogo))
@@ -617,6 +643,7 @@ class ProdutosPage(QFrame):
             imagem_url = imagem_local
 
         tipo_nome = _normalizar_tipo_nome(item.get("tipo") or item.get("tipo_nome"))
+        categoria = _normalizar_categoria(item.get("categoria"))
 
         return {
             "id": item.get("id"),
@@ -624,18 +651,23 @@ class ProdutosPage(QFrame):
             "descricao": str(item.get("nome") or item.get("descricao") or "Produto sem descrição").strip(),
             "tipo": tipo_nome,
             "tipo_nome": tipo_nome,
-            "categoria": str(item.get("categoria") or "Geral").strip(),
+            "categoria": categoria,
+            "ativo": bool(item.get("ativo", True)),
             "preco": _parse_preco(item),
             "estoque_qtd": estoque_qtd,
             "estoque_texto": estoque_texto,
             "imagem": imagem_local,
             "imagem_url": imagem_url,
-            "detalhes": str(item.get("descricao") if item.get("nome") else item.get("detalhes") or item.get("observacoes") or "").strip(),
+            "detalhes": str(
+                item.get("descricao")
+                if item.get("nome")
+                else item.get("detalhes") or item.get("observacoes") or ""
+            ).strip(),
             "atualizado_por": str(item.get("atualizado_por") or "").strip(),
         }
 
-    def set_catalogo(self, catalogo: list[dict]):
-        self._catalogo = [self._normalizar_produto(p) for p in catalogo]
+    def set_catalogo(self, catalogo: list[dict] | None):
+        self._catalogo = [self._normalizar_produto(p) for p in (catalogo or []) if isinstance(p, dict)]
         self._pagina_atual = 1
         self._repopular_tipos()
         self._repopular_categorias()
@@ -644,80 +676,84 @@ class ProdutosPage(QFrame):
 
     def _apply_styles(self):
         self.setStyleSheet(f"""
-            QFrame#card {{
-                background-color: {COLOR_WHITE};
-                border-radius: 14px;
-                border: 1px solid #E2E8F0;
-            }}
-            QFrame#searchBarCard {{
-                background-color: #F8FAFC;
-                border: 1px solid #E2E8F0;
-                border-radius: 12px;
-            }}
+            QFrame#card {{ background-color: {COLOR_WHITE}; border-radius: 14px; border: 1px solid {COLOR_BORDER}; }}
             QFrame#produtoCard {{
                 background-color: {COLOR_WHITE};
-                border: 1px solid #E2E8F0;
-                border-radius: 12px;
+                border: 1px solid {COLOR_BORDER};
+                border-radius: 10px;
             }}
             QFrame#produtoCard:hover {{
-                border-color: {COLOR_PRIMARY};
+                border: 1.5px solid {COLOR_PRIMARY};
+                background-color: #FAFBFF;
             }}
-            QFrame#imgBox {{
-                background-color: {COLOR_BG};
-                border-radius: 8px;
+            QLineEdit#buscaInput {{
+                background-color: {COLOR_WHITE}; border: 1px solid #CBD5E1;
+                border-radius: 8px; padding: 7px 12px; font-size: 12px; color: {COLOR_TEXT};
             }}
-            QLineEdit#googleSearch {{
-                background-color: {COLOR_WHITE};
-                border: 1.5px solid {COLOR_BORDER};
-                border-radius: 20px;
-                padding: 8px 16px;
-                font-size: 13px;
-                color: {COLOR_TEXT};
-            }}
-            QLineEdit#googleSearch:focus {{
-                border-color: {COLOR_PRIMARY};
-            }}
+            QLineEdit#buscaInput:focus {{ border-color: {COLOR_PRIMARY}; }}
             QComboBox {{
-                background-color: {COLOR_WHITE};
-                border: 1.5px solid {COLOR_BORDER};
-                border-radius: 8px;
-                padding: 7px 12px;
-                font-size: 12px;
-                color: {COLOR_TEXT};
+                background-color: {COLOR_WHITE}; border: 1px solid #CBD5E1;
+                border-radius: 8px; padding: 7px 12px; font-size: 12px; color: {COLOR_TEXT};
             }}
-            QPushButton#btnSecondary {{
-                background-color: {COLOR_PRIMARY_LIGHT};
-                color: {COLOR_PRIMARY};
-                border: 1px solid #A5B4FC;
-                border-radius: 8px;
-                padding: 7px 10px;
-                font-size: 12px;
-                font-weight: 700;
+            QPushButton#btnOutline {{
+                background-color: {COLOR_WHITE}; color: {COLOR_PRIMARY};
+                border: 1px solid {COLOR_PRIMARY}; border-radius: 8px;
+                padding: 8px 14px; font-size: 12px; font-weight: 700;
             }}
-            QPushButton#btnSecondary:hover {{
-                background-color: #C7D2FE;
+            QPushButton#btnOutline:hover {{ background-color: {COLOR_PRIMARY_LIGHT}; }}
+            QPushButton#btnNeutral {{
+                background-color: {COLOR_WHITE}; color: {COLOR_PRIMARY};
+                border: 1px solid #CBD5E1; border-radius: 8px;
+                padding: 8px 14px; font-size: 12px; font-weight: 600;
             }}
-            QPushButton#btnSecondary:disabled {{
-                background-color: #F1F5F9;
-                color: #94A3B8;
-                border-color: #E2E8F0;
+            QPushButton#btnNeutral:hover {{ background-color: {COLOR_PRIMARY_LIGHT}; }}
+            QPushButton#btnNeutral:disabled {{
+                background-color: #F1F5F9; color: #94A3B8; border-color: #E2E8F0;
             }}
         """)
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 18, 22, 18)
-        root.setSpacing(14)
+        root.setContentsMargins(24, 20, 24, 18)
+        root.setSpacing(12)
 
-        search_card = QFrame()
-        search_card.setObjectName("searchBarCard")
-        bar_layout = QHBoxLayout(search_card)
-        bar_layout.setContentsMargins(14, 10, 14, 10)
-        bar_layout.setSpacing(10)
+        top = QHBoxLayout()
+        tit_box = QVBoxLayout()
+        lbl_t = QLabel("Produtos")
+        lbl_t.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 20px; font-weight: 700;")
+        lbl_s = QLabel("Catálogo visual (5×4 = até 20 produtos por página). Clique no card para ver detalhes.")
+        lbl_s.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 13px;")
+        tit_box.addWidget(lbl_t)
+        tit_box.addWidget(lbl_s)
+        top.addLayout(tit_box)
+        top.addStretch()
+
+        btn_imprimir_pdf = QPushButton("Impressão (PDF)")
+        btn_imprimir_pdf.setObjectName("btnOutline")
+        btn_imprimir_pdf.setCursor(QCursor(Qt.PointingHandCursor))
+        btn_imprimir_pdf.clicked.connect(self._exportar_pdf)
+
+        btn_atualizar = QPushButton("Atualizar")
+        btn_atualizar.setObjectName("btnNeutral")
+        btn_atualizar.setCursor(QCursor(Qt.PointingHandCursor))
+        btn_atualizar.clicked.connect(lambda: self.carregar_da_api(silencioso=False))
+
+        btn_limpar = QPushButton("Limpar")
+        btn_limpar.setObjectName("btnNeutral")
+        btn_limpar.setCursor(QCursor(Qt.PointingHandCursor))
+        btn_limpar.clicked.connect(self._limpar_filtros)
+
+        top.addWidget(btn_imprimir_pdf)
+        top.addWidget(btn_atualizar)
+        top.addWidget(btn_limpar)
+        root.addLayout(top)
+
+        f_row = QHBoxLayout()
+        f_row.setSpacing(10)
 
         self.txt_busca = QLineEdit()
-        self.txt_busca.setObjectName("googleSearch")
-        self.txt_busca.setPlaceholderText("Pesquisar colchão, código ou modelo...")
+        self.txt_busca.setObjectName("buscaInput")
+        self.txt_busca.setPlaceholderText("Buscar por código/SKU, nome, tipo ou categoria...")
         self.txt_busca.setClearButtonEnabled(True)
 
         self.completer = QCompleter(self)
@@ -735,79 +771,51 @@ class ProdutosPage(QFrame):
         self.cmb_tipo.currentIndexChanged.connect(self._aplicar_filtros)
 
         self.cmb_categoria = QComboBox()
-        self.cmb_categoria.setFixedWidth(150)
+        self.cmb_categoria.setFixedWidth(165)
         self._repopular_categorias()
         self.cmb_categoria.currentTextChanged.connect(self._aplicar_filtros)
 
         self.cmb_ordem = QComboBox()
-        self.cmb_ordem.setFixedWidth(175)
-        self.cmb_ordem.addItems([
-            "Relevância",
-            "Menor preço",
-            "Maior preço",
-            "Nome (A–Z)",
-        ])
+        self.cmb_ordem.setFixedWidth(165)
+        self.cmb_ordem.addItems(["Relevância", "Menor preço", "Maior preço", "Nome (A–Z)"])
         self.cmb_ordem.currentTextChanged.connect(self._aplicar_filtros)
 
-        btn_imprimir_pdf = QPushButton("Imprimir (Gerar PDF)")
-        btn_imprimir_pdf.setObjectName("btnSecondary")
-        btn_imprimir_pdf.setToolTip("Gerar PDF da tabela de produtos separado por tipo")
-        btn_imprimir_pdf.setCursor(QCursor(Qt.PointingHandCursor))
-        btn_imprimir_pdf.clicked.connect(self._exportar_pdf)
-
-        btn_atualizar = QPushButton("Atualizar")
-        btn_atualizar.setObjectName("btnSecondary")
-        btn_atualizar.setToolTip("Sincronizar catálogo com o banco via API")
-        btn_atualizar.setCursor(QCursor(Qt.PointingHandCursor))
-        btn_atualizar.clicked.connect(lambda: self.carregar_da_api(silencioso=False))
-
-        btn_limpar = QPushButton("Limpar")
-        btn_limpar.setObjectName("btnSecondary")
-        btn_limpar.setCursor(QCursor(Qt.PointingHandCursor))
-        btn_limpar.clicked.connect(self._limpar_filtros)
-
-        bar_layout.addWidget(self.txt_busca, 1)
-        bar_layout.addWidget(self.cmb_tipo)
-        bar_layout.addWidget(self.cmb_categoria)
-        bar_layout.addWidget(self.cmb_ordem)
-        bar_layout.addWidget(btn_imprimir_pdf)
-        bar_layout.addWidget(btn_atualizar)
-        bar_layout.addWidget(btn_limpar)
-        root.addWidget(search_card)
-
-        info_row = QHBoxLayout()
         self.lbl_resultados = QLabel()
-        self.lbl_resultados.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 12px; font-weight: 600;")
-        info_row.addWidget(self.lbl_resultados)
-        info_row.addStretch()
-        root.addLayout(info_row)
+        self.lbl_resultados.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 12px;")
 
-        self.grid_container = QWidget()
-        self.grid_layout = QGridLayout(self.grid_container)
-        self.grid_layout.setContentsMargins(2, 2, 2, 2)
-        self.grid_layout.setSpacing(14)
+        f_row.addWidget(self.txt_busca, 1)
+        f_row.addWidget(self.cmb_tipo)
+        f_row.addWidget(self.cmb_categoria)
+        f_row.addWidget(self.cmb_ordem)
+        f_row.addWidget(self.lbl_resultados)
+        root.addLayout(f_row)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setStyleSheet("QScrollArea { background-color: transparent; }")
+
+        self.grid_container = QWidget()
+        self.grid_layout = QGridLayout(self.grid_container)
+        self.grid_layout.setContentsMargins(2, 4, 2, 4)
+        self.grid_layout.setSpacing(14)
         self.scroll.setWidget(self.grid_container)
         root.addWidget(self.scroll, 1)
 
-        # --- BARRA DE PAGINAÇÃO ---
         pag_row = QHBoxLayout()
         pag_row.setSpacing(10)
 
-        self.btn_pagina_anterior = QPushButton("◀ Anterior")
-        self.btn_pagina_anterior.setObjectName("btnSecondary")
+        self.btn_pagina_anterior = QPushButton("← Anterior")
+        self.btn_pagina_anterior.setObjectName("btnNeutral")
         self.btn_pagina_anterior.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_pagina_anterior.clicked.connect(self._ir_pagina_anterior)
 
         self.lbl_paginacao = QLabel("Página 1 de 1")
         self.lbl_paginacao.setAlignment(Qt.AlignCenter)
-        self.lbl_paginacao.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 12px; font-weight: 700;")
+        self.lbl_paginacao.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 12px; font-weight: 700;")
 
-        self.btn_pagina_proxima = QPushButton("Próxima ▶")
-        self.btn_pagina_proxima.setObjectName("btnSecondary")
+        self.btn_pagina_proxima = QPushButton("Próxima →")
+        self.btn_pagina_proxima.setObjectName("btnNeutral")
         self.btn_pagina_proxima.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_pagina_proxima.clicked.connect(self._ir_pagina_proxima)
 
@@ -858,8 +866,7 @@ class ProdutosPage(QFrame):
             printer.setPageMargins(QMarginsF(8, 8, 8, 8), QPageLayout.Millimeter)
 
             doc = QTextDocument()
-            page_rect = printer.pageRect(QPrinter.Point)
-            doc.setPageSize(page_rect.size())
+            doc.setPageSize(printer.pageRect(QPrinter.Point).size())
             doc.setHtml(html_doc)
             doc.print_(printer)
         except Exception as exc:
@@ -891,11 +898,7 @@ class ProdutosPage(QFrame):
 
     def _atualizar_controles_paginacao(self):
         total = self._total_paginas()
-        if self._pagina_atual > total:
-            self._pagina_atual = total
-        if self._pagina_atual < 1:
-            self._pagina_atual = 1
-
+        self._pagina_atual = max(1, min(self._pagina_atual, total))
         self.lbl_paginacao.setText(f"Página {self._pagina_atual} de {total}")
         self.btn_pagina_anterior.setEnabled(self._pagina_atual > 1)
         self.btn_pagina_proxima.setEnabled(self._pagina_atual < total)
@@ -923,7 +926,7 @@ class ProdutosPage(QFrame):
 
     def _repopular_categorias(self):
         atual = self.cmb_categoria.currentText() if hasattr(self, "cmb_categoria") else "Todas"
-        categorias = sorted({p.get("categoria", "Geral") for p in self._catalogo})
+        categorias = sorted({_normalizar_categoria(p.get("categoria")).capitalize() for p in self._catalogo})
         self.cmb_categoria.blockSignals(True)
         self.cmb_categoria.clear()
         self.cmb_categoria.addItem("Todas")
@@ -942,10 +945,21 @@ class ProdutosPage(QFrame):
         self._aplicar_filtros()
 
     def _limpar_filtros(self):
+        self.txt_busca.blockSignals(True)
+        self.cmb_tipo.blockSignals(True)
+        self.cmb_categoria.blockSignals(True)
+        self.cmb_ordem.blockSignals(True)
+
         self.txt_busca.clear()
         self.cmb_tipo.setCurrentIndex(0)
         self.cmb_categoria.setCurrentIndex(0)
         self.cmb_ordem.setCurrentIndex(0)
+
+        self.txt_busca.blockSignals(False)
+        self.cmb_tipo.blockSignals(False)
+        self.cmb_categoria.blockSignals(False)
+        self.cmb_ordem.blockSignals(False)
+        self._aplicar_filtros()
 
     def _aplicar_filtros(self):
         termo = self.txt_busca.text().strip().lower().replace(" - ", " ")
@@ -957,12 +971,13 @@ class ProdutosPage(QFrame):
         itens = []
         for p in self._catalogo:
             tipo_prod = _normalizar_tipo_nome(p.get("tipo") or p.get("tipo_nome"))
+            cat_prod = _normalizar_categoria(p.get("categoria")).capitalize()
             if tipo_sel and tipo_prod.lower() != tipo_sel:
                 continue
-            if cat != "Todas" and p.get("categoria", "Geral") != cat:
+            if cat != "Todas" and cat_prod != cat:
                 continue
             if tokens:
-                alvo = f"{p.get('codigo', '')} {p.get('descricao', '')} {tipo_prod} {p.get('categoria', '')}".lower()
+                alvo = f"{p.get('codigo', '')} {p.get('descricao', '')} {tipo_prod} {cat_prod}".lower()
                 if not all(tok in alvo for tok in tokens):
                     continue
             itens.append(p)
@@ -984,11 +999,12 @@ class ProdutosPage(QFrame):
         if qtd > 0:
             inicio = (self._pagina_atual - 1) * ITENS_POR_PAGINA + 1
             fim = min(self._pagina_atual * ITENS_POR_PAGINA, qtd)
-            self.lbl_resultados.setText(f"{qtd} produto(s) encontrado(s) — exibindo {inicio}–{fim}{sufixo}")
+            self.lbl_resultados.setText(f"{qtd} produto(s) — {inicio}–{fim}{sufixo}")
         else:
-            self.lbl_resultados.setText(f"0 produto(s) encontrado(s){sufixo}")
+            self.lbl_resultados.setText(f"0 produto(s){sufixo}")
 
     def _renderizar_grade(self):
+        self.grid_container.setUpdatesEnabled(False)
         while self.grid_layout.count():
             item = self.grid_layout.takeAt(0)
             widget = item.widget()
@@ -1007,26 +1023,27 @@ class ProdutosPage(QFrame):
             vazio = QLabel(msg)
             vazio.setAlignment(Qt.AlignCenter)
             vazio.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 13px; padding: 32px;")
-            self.grid_layout.addWidget(vazio, 0, 0, 1, COLUNAS_GRADE)
+            self.grid_layout.addWidget(vazio, 0, 0, 1, COLUNAS_GRID)
             self._atualizar_rotulo_resultados()
+            self.grid_container.setUpdatesEnabled(True)
             return
 
         inicio = (self._pagina_atual - 1) * ITENS_POR_PAGINA
-        fim = inicio + ITENS_POR_PAGINA
-        pagina_itens = self._filtrados[inicio:fim]
+        pagina_itens = self._filtrados[inicio:inicio + ITENS_POR_PAGINA]
 
-        for col in range(COLUNAS_GRADE):
+        for col in range(COLUNAS_GRID):
             self.grid_layout.setColumnStretch(col, 1)
 
         for idx, produto in enumerate(pagina_itens):
-            row = idx // COLUNAS_GRADE
-            col = idx % COLUNAS_GRADE
+            row = idx // COLUNAS_GRID
+            col = idx % COLUNAS_GRID
             card = ProdutoCard(produto)
             card.detalhes_clicked.connect(self._abrir_detalhes)
             self.grid_layout.addWidget(card, row, col)
             self._cards.append(card)
 
         self._atualizar_rotulo_resultados()
+        self.grid_container.setUpdatesEnabled(True)
 
     def _abrir_detalhes(self, produto: dict):
         dialog = DetalheProdutoDialog(produto, self)

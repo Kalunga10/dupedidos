@@ -26,7 +26,10 @@ from PySide6.QtWidgets import (
 try:
     from telas.produtos import API_BASE_URL_PADRAO
 except ImportError:
-    API_BASE_URL_PADRAO = "http://127.0.0.1:8000"
+    try:
+        from produtos import API_BASE_URL_PADRAO
+    except ImportError:
+        API_BASE_URL_PADRAO = "http://127.0.0.1:8000"
 
 # --- PALETA ALINHADA AO principal.pyw / novo_pedido.pyw ---
 COLOR_PRIMARY = "#1B2380"

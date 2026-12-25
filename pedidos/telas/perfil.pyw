@@ -305,7 +305,7 @@ class PerfilPage(QWidget):
                 font-weight: bold;
             }}
             QPushButton:hover {{ background-color: #D1D9FF; }}
-            QPushButton:disabled {{ opacity: 0.6; }}
+            QPushButton:disabled {{ color: #94A3B8; border-color: #CBD5E1; }}
         """)
         self.btn_rotacionar_key.clicked.connect(self._rotacionar_api_key)
 

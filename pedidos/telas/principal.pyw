@@ -4,6 +4,7 @@ import math
 import os
 import random
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urljoin
 import requests
@@ -26,7 +27,12 @@ COLOR_BG = "#F4F6FA"
 COLOR_WHITE = "#FFFFFF"
 COLOR_BORDER = "#CBD5E1"
 
-API_BASE_URL = os.getenv("DUSONO_API_BASE_URL", "http://127.0.0.1:8000")
+DEFAULT_API_BASE_URL = "http://127.0.0.1:8000"
+API_BASE_URL = (
+    os.getenv("DUSONO_API_URL")
+    or os.getenv("DUSONO_API_BASE_URL")
+    or DEFAULT_API_BASE_URL
+).strip()
 API_PARCEIRO_ENDPOINT = os.getenv("DUSONO_API_PARCEIRO_ENDPOINT", "/api/v1/parceiro")
 API_VENDAS_ENDPOINT = os.getenv("DUSONO_API_VENDAS_ENDPOINT", "/api/v1/vendas-diarias")
 
@@ -41,26 +47,14 @@ CENTER_IMAGE_CANDIDATES = [
     "../img/logo_pedidos",
     "img/logo_pedidos.jpeg",
 ]
-PRODUTOS_CANDIDATES = [
-    "produtos.pyw",
-    "produtos.py",
-]
-NOVO_PEDIDO_CANDIDATES = [
-    "novo_pedido.pyw",
-    "novo_pedido.py",
-]
-ACOMPANHAR_PEDIDOS_CANDIDATES = [
-    "acompanhar_pedidos.pyw",
-    "acompanhar_pedidos.py",
-]
-INVENTARIO_CANDIDATES = [
-    "inventario.pyw",
-    "inventario.py",
-]
-PERFIL_CANDIDATES = [
-    "perfil.pyw",
-    "perfil.py",
-]
+
+MODULE_SPECS = {
+    "produtos": (["produtos.pyw", "produtos.py"], "produtos_module", ("ProdutosPage",)),
+    "criar_pedido": (["novo_pedido.pyw", "novo_pedido.py"], "novo_pedido_module", ("CriarPedidoPage", "NovoPedidoPage", "NovoPedidoWidget")),
+    "acompanhar_pedidos": (["acompanhar_pedidos.pyw", "acompanhar_pedidos.py"], "acompanhar_pedidos_module", ("AcompanharPedidosPage",)),
+    "inventario": (["inventario.pyw", "inventario.py"], "inventario_module", ("InventarioPage",)),
+    "editar_perfil": (["perfil.pyw", "perfil.py"], "perfil_module", ("PerfilPage",)),
+}
 
 PARCEIRO_PADRAO = {
     "id": None,
@@ -97,6 +91,23 @@ MESES_PT = [
 ]
 
 
+def _normalizar_base_url(url: str | None) -> str:
+    texto = (url or "").strip()
+    if not texto:
+        texto = (
+            os.getenv("DUSONO_API_URL")
+            or os.getenv("DUSONO_API_BASE_URL")
+            or API_BASE_URL
+            or DEFAULT_API_BASE_URL
+        ).strip()
+    texto = texto.rstrip("/")
+    for sufixo in ("/api/v1/login", "/api/v1"):
+        if texto.endswith(sufixo):
+            texto = texto[: -len(sufixo)].rstrip("/")
+            break
+    return texto or DEFAULT_API_BASE_URL
+
+
 def _to_float(valor, padrao: float = 0.0) -> float:
     if valor is None or valor == "":
         return padrao
@@ -126,12 +137,8 @@ def _normalizar_parceiro(dados: dict | None) -> dict:
         or base["nome"]
     )
     merged["nome"] = str(nome_exibicao).strip() or base["nome"]
-    merged["razao_social"] = str(
-        dados.get("razao_social") or merged["nome"]
-    ).strip()
-    merged["nome_fantasia"] = str(
-        dados.get("nome_fantasia") or merged["nome"]
-    ).strip()
+    merged["razao_social"] = str(dados.get("razao_social") or merged["nome"]).strip()
+    merged["nome_fantasia"] = str(dados.get("nome_fantasia") or merged["nome"]).strip()
     usado_raw = (
         dados.get("credito_usado")
         if "credito_usado" in dados
@@ -219,18 +226,34 @@ def _normalizar_registro_venda(item: dict) -> dict:
     }
 
 
-def _load_module_widget(file_path: Path, module_name: str, class_names: tuple[str, ...]):
+_CLASS_CACHE: dict[str, type | None] = {}
+
+
+def _load_module_widget(candidates: list[str], module_name: str, class_names: tuple[str, ...]):
+    file_path = resolve_first_existing(candidates)
+    cache_key = f"{file_path}:{','.join(class_names)}"
+    if cache_key in _CLASS_CACHE:
+        return _CLASS_CACHE[cache_key]
+
     if not file_path.exists():
+        _CLASS_CACHE[cache_key] = None
         return None
+
     spec = importlib.util.spec_from_file_location(module_name, str(file_path))
     if spec is None or spec.loader is None:
+        _CLASS_CACHE[cache_key] = None
         return None
+
     module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
     spec.loader.exec_module(module)
     for attr_name in class_names:
         cls = getattr(module, attr_name, None)
         if isinstance(cls, type) and issubclass(cls, QWidget):
+            _CLASS_CACHE[cache_key] = cls
             return cls
+
+    _CLASS_CACHE[cache_key] = None
     return None
 
 
@@ -249,8 +272,163 @@ class ZParticle:
         self.max_life = max_life
 
 
+class ZZLoadingWidget(QWidget):
+    """Indicador de carregamento compacto no estilo 'ZZzzzZZZZ'."""
+
+    def __init__(self, texto: str = "Carregando", parent=None):
+        super().__init__(parent)
+        self._texto = texto
+        self._time = 0.0
+        self._active = False
+        self._rng = random.Random(108)
+        self._particles: list[ZParticle] = []
+        self._spawn_acc = 0.0
+
+        self.setFixedHeight(32)
+        self.setMinimumWidth(215)
+        self.setVisible(False)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(24)
+        self._timer.timeout.connect(self._step)
+
+        for i in range(6):
+            self._particles.append(self._make_particle(progress=i / 6.0))
+
+    def _make_particle(self, progress: float = 0.0) -> ZParticle:
+        glyph = self._rng.choice(["ZZ", "z", "zzz", "Z", "ZZZZ"])
+        size = 13 if glyph == "ZZZZ" else (11 if glyph in ("ZZ", "zzz") else 9)
+        max_life = self._rng.uniform(1.1, 1.8)
+        life = progress * max_life
+        base_x = self._rng.uniform(118.0, 200.0)
+        y = 26.0 - life * 13.0
+        return ZParticle(
+            glyph=glyph,
+            x=base_x,
+            y=y,
+            speed=self._rng.uniform(11.0, 17.0),
+            size=size,
+            phase=self._rng.uniform(0.0, math.tau),
+            amp=self._rng.uniform(2.5, 6.0),
+            rotation=self._rng.uniform(-14.0, 12.0),
+            life=life,
+            max_life=max_life,
+        )
+
+    def iniciar(self, texto: str = "Carregando"):
+        self._texto = texto
+        self._active = True
+        self.setVisible(True)
+        if not self._timer.isActive():
+            self._timer.start()
+        self.update()
+
+    def parar(self):
+        self._active = False
+        if self._timer.isActive():
+            self._timer.stop()
+        self.setVisible(False)
+
+    def _step(self):
+        dt = 0.024
+        self._time += dt
+        self._spawn_acc += dt
+
+        if self._spawn_acc >= 0.24 and len(self._particles) < 10:
+            self._spawn_acc = 0.0
+            self._particles.append(self._make_particle(progress=0.0))
+
+        vivos = []
+        for p in self._particles:
+            p.life += dt
+            p.y -= p.speed * dt
+            p.x += dt * 7.5
+            if p.life < p.max_life:
+                vivos.append(p)
+        self._particles = vivos
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 9.0, 9.0)
+        painter.fillPath(path, QColor(COLOR_PRIMARY_LIGHT))
+        painter.setPen(QPen(QColor("#C7D2FE"), 1.0))
+        painter.drawPath(path)
+
+        font_lbl = QFont("Segoe UI", 9, QFont.Bold)
+        painter.setFont(font_lbl)
+        painter.setPen(QColor(COLOR_PRIMARY))
+        painter.drawText(QRectF(10, 0, 108, rect.height()), Qt.AlignVCenter | Qt.AlignLeft, self._texto)
+
+        for p in self._particles:
+            t = p.life / p.max_life
+            if t < 0.2:
+                alpha = t / 0.2
+            elif t > 0.75:
+                alpha = max(0.0, (1.0 - t) / 0.25)
+            else:
+                alpha = 1.0
+
+            wave_y = p.y + math.sin(self._time * 6.0 + p.phase) * 2.2
+            x = min(rect.right() - 48.0, max(112.0, p.x + math.cos(self._time * 4.5 + p.phase) * p.amp))
+
+            font_z = QFont("Segoe UI", p.size, QFont.Bold)
+            painter.save()
+            painter.translate(QPointF(x, wave_y))
+            painter.rotate(p.rotation + math.sin(self._time * 5.0 + p.phase) * 6.0)
+            painter.setFont(font_z)
+
+            glow = QColor(COLOR_WHITE)
+            glow.setAlphaF(alpha * 0.85)
+            painter.setPen(QPen(glow, 2.5))
+            painter.drawText(QPointF(0, 0), p.glyph)
+
+            fg = QColor(COLOR_PRIMARY)
+            fg.setAlphaF(alpha * 0.95)
+            painter.setPen(fg)
+            painter.drawText(QPointF(0, 0), p.glyph)
+            painter.restore()
+
+        painter.end()
+
+
+class _CarregandoEscopo:
+    """Ativa cursor de espera e animação ZZzzzZZZZ durante operações de rede/navegação."""
+
+    def __init__(self, janela: "MainWindow | None", mensagem: str = "Carregando"):
+        self._janela = janela if isinstance(janela, MainWindow) else None
+        self._mensagem = mensagem
+        self._cursor = False
+
+    def __enter__(self):
+        app = QApplication.instance()
+        if app is not None:
+            app.setOverrideCursor(QCursor(Qt.WaitCursor))
+            self._cursor = True
+        if self._janela is not None:
+            self._janela.set_loading(True, self._mensagem)
+        return self
+
+    def atualizar(self, mensagem: str):
+        self._mensagem = mensagem
+        if self._janela is not None:
+            self._janela.set_loading(True, mensagem)
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._janela is not None:
+            self._janela.set_loading(False)
+        if self._cursor:
+            app = QApplication.instance()
+            if app is not None:
+                app.restoreOverrideCursor()
+
+
 class HomeBannerPage(QFrame):
-    """Banner central cobrindo a área do card sem cortar topo/base, com animação 'zzzZZZZ'."""
+    """Banner central com animação 'zzzZZZZ'."""
 
     def __init__(self, image_path: Path, fallback_text: str, parent=None):
         super().__init__(parent)
@@ -265,7 +443,7 @@ class HomeBannerPage(QFrame):
         self._rng = random.Random(42)
 
         self._timer = QTimer(self)
-        self._timer.setInterval(16)
+        self._timer.setInterval(24)
         self._timer.timeout.connect(self._step_animation)
         self._timer.start()
 
@@ -298,7 +476,7 @@ class HomeBannerPage(QFrame):
         return ZParticle(glyph, origin_x, y, speed, size, phase, amp, rotation, life, max_life)
 
     def _step_animation(self):
-        dt = 0.016
+        dt = 0.024
         self._time += dt
         self._spawn_acc += dt
 
@@ -327,11 +505,7 @@ class HomeBannerPage(QFrame):
 
         if self._original_pixmap.isNull():
             painter.setPen(QColor(COLOR_TEXT_MUTED))
-            painter.drawText(
-                self.rect(),
-                Qt.AlignCenter,
-                f"{self._fallback_text}\n({self._image_path})"
-            )
+            painter.drawText(self.rect(), Qt.AlignCenter, f"{self._fallback_text}\n({self._image_path})")
             painter.end()
             return
 
@@ -339,31 +513,19 @@ class HomeBannerPage(QFrame):
         clip_path = QPainterPath()
         clip_path.addRoundedRect(clip_rect, 13.0, 13.0)
         painter.setClipPath(clip_path)
-
         painter.fillRect(clip_rect, QColor("#F3F6FA"))
 
         pad = 10.0
         avail = clip_rect.adjusted(pad, pad, -pad, -pad)
-        scaled = self._original_pixmap.scaled(
-            avail.size().toSize(),
-            Qt.KeepAspectRatio,
-            Qt.SmoothTransformation
-        )
+        scaled = self._original_pixmap.scaled(avail.size().toSize(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
         x = avail.left() + (avail.width() - scaled.width()) / 2.0
         y = avail.top() + (avail.height() - scaled.height()) / 2.0
         self._rect_img = QRectF(x, y, scaled.width(), scaled.height())
-
         painter.drawPixmap(QPointF(x, y), scaled)
 
         for p in self._particles:
             t = p.life / p.max_life
-            if t < 0.18:
-                alpha = t / 0.18
-            elif t > 0.72:
-                alpha = max(0.0, (1.0 - t) / 0.28)
-            else:
-                alpha = 1.0
-
+            alpha = (t / 0.18) if t < 0.18 else (max(0.0, (1.0 - t) / 0.28) if t > 0.72 else 1.0)
             wave_x = p.x + math.sin(self._time * 2.2 + p.phase) * p.amp + (t * 28.0)
             scale = 0.85 + 0.35 * t
 
@@ -457,8 +619,7 @@ class InformarVendaDialog(QDialog):
     def _validar_e_aceitar(self):
         if self.valor_spin.value() <= 0:
             data_str = self.date_edit.date().toString("dd/MM/yyyy")
-            eh_hoje = self.date_edit.date() == QDate.currentDate()
-            alvo = "hoje" if eh_hoje else data_str
+            alvo = "hoje" if self.date_edit.date() == QDate.currentDate() else data_str
             resposta = QMessageBox.question(
                 self,
                 "Venda zerada",
@@ -492,15 +653,16 @@ class VendasInformativoPage(QFrame):
     abrir_acompanhar_solicitado = Signal()
     venda_diaria_registrada = Signal(dict)
 
-    def __init__(self, api_context_getter=None, parent=None):
+    def __init__(self, api_context_getter=None, http_session: requests.Session | None = None, parent=None):
         super().__init__(parent)
         self.setObjectName("card")
         self._api_context_getter = api_context_getter
+        self._http = http_session or requests.Session()
         self._parceiro_atual = dict(PARCEIRO_PADRAO)
         self._registros: list[dict] = []
+        self._historico_carregado = False
         _limpar_cache_vendas_legado()
         self._build_ui()
-        self.carregar_historico()
 
     def _build_ui(self):
         scroll = QScrollArea(self)
@@ -523,6 +685,9 @@ class VendasInformativoPage(QFrame):
         tit_box.addWidget(lbl_sub)
         header.addLayout(tit_box)
         header.addStretch()
+
+        self.loading_vendas = ZZLoadingWidget("Carregando vendas", self)
+        header.addWidget(self.loading_vendas)
 
         btn_atualizar = QPushButton("Atualizar")
         btn_atualizar.setCursor(QCursor(Qt.PointingHandCursor))
@@ -627,12 +792,12 @@ class VendasInformativoPage(QFrame):
         layout.addLayout(acoes)
 
         self.historico_box = QFrame()
-        self.historico_box.setStyleSheet(f"""
-            QFrame {{
+        self.historico_box.setStyleSheet("""
+            QFrame {
                 background-color: #F8FAFC;
                 border: 1px solid #E2E8F0;
                 border-radius: 12px;
-            }}
+            }
         """)
         hist_layout = QVBoxLayout(self.historico_box)
         hist_layout.setContentsMargins(18, 16, 18, 16)
@@ -648,8 +813,7 @@ class VendasInformativoPage(QFrame):
         self.combo_mes = QComboBox()
         for num, nome in MESES_PT:
             self.combo_mes.addItem(nome, num)
-        mes_atual = QDate.currentDate().month()
-        idx_mes = self.combo_mes.findData(mes_atual)
+        idx_mes = self.combo_mes.findData(QDate.currentDate().month())
         if idx_mes != -1:
             self.combo_mes.setCurrentIndex(idx_mes)
         self.combo_mes.currentIndexChanged.connect(self._on_filtro_alterado)
@@ -685,12 +849,12 @@ class VendasInformativoPage(QFrame):
         layout.addWidget(self.historico_box)
 
         painel_info = QFrame()
-        painel_info.setStyleSheet(f"""
-            QFrame {{
+        painel_info.setStyleSheet("""
+            QFrame {
                 background-color: #F8FAFC;
                 border: 1px solid #E2E8F0;
                 border-radius: 12px;
-            }}
+            }
         """)
         info_layout = QVBoxLayout(painel_info)
         info_layout.setContentsMargins(18, 14, 18, 14)
@@ -740,16 +904,16 @@ class VendasInformativoPage(QFrame):
 
     def _on_atualizar(self):
         self.atualizar_solicitado.emit()
-        self.carregar_historico()
+        self.carregar_historico(forcar=True)
 
     def _on_filtro_alterado(self):
-        self.carregar_historico()
+        self.carregar_historico(forcar=True)
 
     def _headers_api(self) -> dict | None:
         if not callable(self._api_context_getter):
             return None
         ctx = self._api_context_getter() or {}
-        base_url = (ctx.get("base_url") or API_BASE_URL).strip()
+        base_url = _normalizar_base_url(ctx.get("base_url"))
         if not base_url or not API_VENDAS_ENDPOINT:
             return None
         headers = {"Content-Type": "application/json"}
@@ -783,8 +947,9 @@ class VendasInformativoPage(QFrame):
             params["mes"] = mes
         if ano:
             params["ano"] = ano
+        self.loading_vendas.iniciar("Buscando vendas")
         try:
-            resp = requests.get(cfg["url"], headers=cfg["headers"], params=params, timeout=5)
+            resp = self._http.get(cfg["url"], headers=cfg["headers"], params=params, timeout=5.0)
             if resp.status_code != 200:
                 return [], f"HTTP {resp.status_code}"
             payload = resp.json()
@@ -797,13 +962,16 @@ class VendasInformativoPage(QFrame):
             return [_normalizar_registro_venda(item) for item in brutos if isinstance(item, dict)], None
         except Exception as exc:
             return [], str(exc)
+        finally:
+            self.loading_vendas.parar()
 
     def _enviar_venda_api(self, registro: dict) -> tuple[bool, str]:
         cfg = self._headers_api()
         if not cfg:
             return False, "API não configurada."
+        self.loading_vendas.iniciar("Enviando venda")
         try:
-            resp = requests.post(cfg["url"], headers=cfg["headers"], json=registro, timeout=6)
+            resp = self._http.post(cfg["url"], headers=cfg["headers"], json=registro, timeout=6.0)
             if resp.status_code in (200, 201):
                 try:
                     data = resp.json()
@@ -818,11 +986,13 @@ class VendasInformativoPage(QFrame):
                 detalhe = str(resp.json().get("detail") or "")
             except Exception:
                 detalhe = resp.text or ""
-            if "já existe" in detalhe.lower() or "duplicate" in detalhe.lower() or "unique" in detalhe.lower():
+            if any(k in detalhe.lower() for k in ("já existe", "duplicate", "unique")):
                 return False, "duplicada"
             return False, detalhe or f"HTTP {resp.status_code}"
         except Exception as exc:
             return False, str(exc)
+        finally:
+            self.loading_vendas.parar()
 
     def _abrir_dialog_venda_diaria(self):
         parceiro_id = self._parceiro_atual.get("id")
@@ -852,8 +1022,7 @@ class VendasInformativoPage(QFrame):
             QMessageBox.warning(
                 self,
                 "Lançamento duplicado",
-                f"Já existe uma venda diária registrada para {registro['data_formatada']}. "
-                "Não é permitido lançar dois valores diários para a mesma data.",
+                f"Já existe uma venda diária registrada para {registro['data_formatada']}.",
             )
             return
 
@@ -864,7 +1033,7 @@ class VendasInformativoPage(QFrame):
                 "Lançamento duplicado",
                 f"O servidor recusou o lançamento: já existe venda registrada para {registro['data_formatada']}.",
             )
-            self.carregar_historico()
+            self.carregar_historico(forcar=True)
             return
 
         if not ok_api:
@@ -891,7 +1060,7 @@ class VendasInformativoPage(QFrame):
         self.combo_mes.blockSignals(False)
 
         self.historico_box.setVisible(True)
-        self.carregar_historico()
+        self.carregar_historico(forcar=True)
         self.venda_diaria_registrada.emit(registro)
         QMessageBox.information(
             self,
@@ -900,17 +1069,19 @@ class VendasInformativoPage(QFrame):
         )
 
     def _alternar_ou_consultar_historico(self):
-        self.carregar_historico()
-        if not self.historico_box.isVisible():
-            self.historico_box.setVisible(True)
+        self.carregar_historico(forcar=True)
+        self.historico_box.setVisible(True)
 
-    def carregar_historico(self):
+    def carregar_historico(self, forcar: bool = False):
+        if self._historico_carregado and not forcar:
+            return
         _limpar_cache_vendas_legado()
         mes_atual = self.combo_mes.currentData() if hasattr(self, "combo_mes") else None
         ano_atual_filtro = self.combo_ano.currentData() if hasattr(self, "combo_ano") else None
 
         remotos, erro = self._buscar_vendas_api(mes=mes_atual or None, ano=ano_atual_filtro or None)
         self._registros = remotos if erro is None else []
+        self._historico_carregado = erro is None
         self._renderizar_historico(erro_api=erro)
 
     def _renderizar_historico(self, erro_api: str | None = None):
@@ -918,32 +1089,26 @@ class VendasInformativoPage(QFrame):
         ano_filtro = self.combo_ano.currentData()
         parceiro_id = self._parceiro_atual.get("id")
 
-        filtrados = []
-        for r in self._registros:
-            norm = _normalizar_registro_venda(r)
-            if parceiro_id is not None and norm["parceiro_id"] not in (None, parceiro_id):
-                continue
-            if mes_filtro and norm["mes"] != mes_filtro:
-                continue
-            if ano_filtro and norm["ano"] != ano_filtro:
-                continue
-            filtrados.append(norm)
-
+        filtrados = [
+            _normalizar_registro_venda(r)
+            for r in self._registros
+            if (parceiro_id is None or _normalizar_registro_venda(r)["parceiro_id"] in (None, parceiro_id))
+            and (not mes_filtro or _normalizar_registro_venda(r)["mes"] == mes_filtro)
+            and (not ano_filtro or _normalizar_registro_venda(r)["ano"] == ano_filtro)
+        ]
         filtrados.sort(key=lambda item: str(item.get("data", "")), reverse=True)
 
+        self.tabela_vendas.setUpdatesEnabled(False)
         self.tabela_vendas.setRowCount(len(filtrados))
         total_valor = 0.0
         for row, item in enumerate(filtrados):
             valor = _to_float(item.get("valor"), 0.0)
             total_valor += valor
-            data_txt = item.get("data_formatada") or str(item.get("data", ""))
-            qtd_txt = str(item.get("quantidade", 0))
-            obs_txt = str(item.get("observacao", "") or "—")
-
-            self.tabela_vendas.setItem(row, 0, QTableWidgetItem(data_txt))
-            self.tabela_vendas.setItem(row, 1, QTableWidgetItem(qtd_txt))
+            self.tabela_vendas.setItem(row, 0, QTableWidgetItem(item.get("data_formatada") or str(item.get("data", ""))))
+            self.tabela_vendas.setItem(row, 1, QTableWidgetItem(str(item.get("quantidade", 0))))
             self.tabela_vendas.setItem(row, 2, QTableWidgetItem(formatar_moeda_brl(valor)))
-            self.tabela_vendas.setItem(row, 3, QTableWidgetItem(obs_txt))
+            self.tabela_vendas.setItem(row, 3, QTableWidgetItem(str(item.get("observacao", "") or "—")))
+        self.tabela_vendas.setUpdatesEnabled(True)
 
         if erro_api:
             self.lbl_total_periodo.setText(f"API indisponível ({erro_api})")
@@ -997,20 +1162,41 @@ class MainWindow(QMainWindow):
         cliente: str = "",
         parceiro_info: dict | None = None,
         api_client=None,
+        base_url: str = "",
+        api_base_url: str = "",
+        api_url: str = "",
         parent=None,
     ):
         super().__init__(parent)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.username = username
         self.token = token
         self.api_key = api_key
         self.cliente = cliente
         self.api_client = api_client
+        self._http = requests.Session()
+        self._ultimo_sync_parceiro = 0.0
+
+        url_origem = (
+            getattr(api_client, "base_url", "")
+            or base_url
+            or api_base_url
+            or api_url
+            or os.getenv("DUSONO_API_URL")
+            or os.getenv("DUSONO_API_BASE_URL")
+            or API_BASE_URL
+        )
+        self.api_base_url = _normalizar_base_url(url_origem)
+        os.environ["DUSONO_API_URL"] = self.api_base_url
+        os.environ["DUSONO_API_BASE_URL"] = self.api_base_url
 
         dados_iniciais = parceiro if isinstance(parceiro, dict) else parceiro_info
         self.parceiro_info = _normalizar_parceiro(dados_iniciais)
         self._pages: dict[str, QWidget] = {}
-        self._sair_sem_confirmar = False
-        self._encerrando_sessao = False
+        self._navegando = False
+        self._encerrando = False
+        self._sair_definitivo = False
+        self._loading_depth = 0
 
         self.setWindowTitle("Du'sono - Sistema de Pedidos Para Fábrica")
         self.resize(1040, 680)
@@ -1021,62 +1207,58 @@ class MainWindow(QMainWindow):
         self._apply_styles()
         self._build_menu_bar()
         self._build_ui()
-        self._carregar_parceiro_api()
-        self._link_modulos()
         self._atualizar_rodape()
+        self.pedido_criado.connect(lambda _p: self._carregar_parceiro_api(forcar=True))
+
+        # Watchdog de segurança para destravar o rodapé/menu se algum módulo não encerrar o loading
+        self._loading_watchdog = QTimer(self)
+        self._loading_watchdog.setSingleShot(True)
+        self._loading_watchdog.setInterval(12_000)
+        self._loading_watchdog.timeout.connect(self.reset_loading)
+
+        QTimer.singleShot(80, lambda: self._carregar_parceiro_api(forcar=True))
 
         self._timer_rodape = QTimer(self)
         self._timer_rodape.setInterval(30_000)
         self._timer_rodape.timeout.connect(self._atualizar_rodape)
         self._timer_rodape.start()
 
+    def reset_loading(self):
+        self._loading_depth = 0
+        if hasattr(self, "_loading_watchdog") and self._loading_watchdog.isActive():
+            self._loading_watchdog.stop()
+        if hasattr(self, "loading_footer"):
+            self.loading_footer.parar()
+        self.menuBar().setEnabled(True)
+
+    def set_loading(self, active: bool, mensagem: str = "Carregando"):
+        if not hasattr(self, "loading_footer"):
+            return
+        if active:
+            self._loading_depth += 1
+            self.loading_footer.iniciar(mensagem)
+            self.menuBar().setEnabled(False)
+            if hasattr(self, "_loading_watchdog"):
+                self._loading_watchdog.start()
+        else:
+            self._loading_depth = max(0, self._loading_depth - 1)
+            if self._loading_depth == 0:
+                if hasattr(self, "_loading_watchdog") and self._loading_watchdog.isActive():
+                    self._loading_watchdog.stop()
+                self.loading_footer.parar()
+                self.menuBar().setEnabled(True)
+
     def _apply_styles(self):
         self.setStyleSheet(f"""
-            QMainWindow {{
-                background-color: {COLOR_BG};
-                font-family: 'Segoe UI', Arial, sans-serif;
-            }}
-            QMenuBar {{
-                background-color: {COLOR_PRIMARY};
-                color: {COLOR_WHITE};
-                padding: 4px 8px;
-                font-size: 13px;
-                font-weight: 600;
-            }}
-            QMenuBar::item:selected {{
-                background-color: {COLOR_PRIMARY_HOVER};
-                border-radius: 6px;
-            }}
-            QMenu {{
-                background-color: {COLOR_WHITE};
-                color: {COLOR_TEXT};
-                border: 1px solid {COLOR_BORDER};
-                border-radius: 8px;
-                padding: 6px;
-            }}
-            QMenu::item {{
-                padding: 8px 18px;
-                border-radius: 6px;
-            }}
-            QMenu::item:selected {{
-                background-color: {COLOR_PRIMARY_LIGHT};
-                color: {COLOR_PRIMARY};
-            }}
-            QFrame#card {{
-                background-color: {COLOR_WHITE};
-                border-radius: 14px;
-                border: 1px solid #E2E8F0;
-            }}
-            QFrame#parceiroBox {{
-                background-color: {COLOR_PRIMARY_LIGHT};
-                border: 1px solid #C7D2FE;
-                border-radius: 10px;
-            }}
-            QFrame#footer {{
-                background-color: {COLOR_WHITE};
-                border-radius: 10px;
-                border: 1px solid #E2E8F0;
-            }}
+            QMainWindow {{ background-color: {COLOR_BG}; font-family: 'Segoe UI', Arial, sans-serif; }}
+            QMenuBar {{ background-color: {COLOR_PRIMARY}; color: {COLOR_WHITE}; padding: 4px 8px; font-size: 13px; font-weight: 600; }}
+            QMenuBar::item:selected {{ background-color: {COLOR_PRIMARY_HOVER}; border-radius: 6px; }}
+            QMenu {{ background-color: {COLOR_WHITE}; color: {COLOR_TEXT}; border: 1px solid {COLOR_BORDER}; border-radius: 8px; padding: 6px; }}
+            QMenu::item {{ padding: 8px 18px; border-radius: 6px; }}
+            QMenu::item:selected {{ background-color: {COLOR_PRIMARY_LIGHT}; color: {COLOR_PRIMARY}; }}
+            QFrame#card {{ background-color: {COLOR_WHITE}; border-radius: 14px; border: 1px solid #E2E8F0; }}
+            QFrame#parceiroBox {{ background-color: {COLOR_PRIMARY_LIGHT}; border: 1px solid #C7D2FE; border-radius: 10px; }}
+            QFrame#footer {{ background-color: {COLOR_WHITE}; border-radius: 10px; border: 1px solid #E2E8F0; }}
         """)
 
     def _build_menu_bar(self):
@@ -1108,7 +1290,7 @@ class MainWindow(QMainWindow):
 
         act_refresh = QAction("Refresh", self)
         act_refresh.setShortcut(QKeySequence("F5"))
-        act_refresh.setToolTip("Reiniciar telas e sincronizar dados sem deslogar (F5)")
+        act_refresh.setToolTip("Sincronizar dados sem deslogar (F5)")
         menu_bar.addAction(act_refresh)
 
         menu_bar.addSeparator()
@@ -1143,11 +1325,7 @@ class MainWindow(QMainWindow):
         disponivel = max(0.0, limite - usado) if limite > 0 else 0.0
         pct = (usado / limite * 100.0) if limite > 0 else 0.0
         cor_usado = "#DC2626" if (limite > 0 and usado >= limite) else COLOR_PRIMARY
-        texto_usado = (
-            f"{formatar_moeda_brl(usado)} ({pct:.0f}%)"
-            if limite > 0
-            else formatar_moeda_brl(usado)
-        )
+        texto_usado = f"{formatar_moeda_brl(usado)} ({pct:.0f}%)" if limite > 0 else formatar_moeda_brl(usado)
 
         grid.addWidget(campo("Loja", self.parceiro_info["nome"]), 0, 0)
         grid.addWidget(campo("CNPJ", self.parceiro_info["cnpj"]), 0, 1)
@@ -1155,10 +1333,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(campo("Limite de crédito", formatar_moeda_brl(limite)), 0, 3)
 
         grid.addWidget(campo("Endereço", self.parceiro_info["endereco"]), 1, 0)
-        grid.addWidget(
-            campo("Cidade/UF", f"{self.parceiro_info['cidade']} - {self.parceiro_info['estado']}"),
-            1, 1
-        )
+        grid.addWidget(campo("Cidade/UF", f"{self.parceiro_info['cidade']} - {self.parceiro_info['estado']}"), 1, 1)
         grid.addWidget(campo("Responsável", self.parceiro_info["responsavel"]), 1, 2)
         grid.addWidget(campo("Crédito usado", texto_usado, cor_usado), 1, 3)
 
@@ -1168,7 +1343,6 @@ class MainWindow(QMainWindow):
         return box
 
     def set_parceiro_info(self, info: dict):
-        """Atualiza os dados do parceiro exibidos ao lado do logo."""
         self.parceiro_info = _normalizar_parceiro({**self.parceiro_info, **(info or {})})
         if hasattr(self, "_header_layout") and hasattr(self, "_parceiro_box"):
             self._header_layout.removeWidget(self._parceiro_box)
@@ -1179,7 +1353,6 @@ class MainWindow(QMainWindow):
             self.vendas_informativo_page.atualizar_dados(self.parceiro_info)
 
     def set_credito(self, limite_credito: float, credito_usado: float):
-        """Atualiza apenas o limite de crédito e o crédito usado no cabeçalho."""
         self.set_parceiro_info({
             **self.parceiro_info,
             "limite_credito": _to_float(limite_credito),
@@ -1187,20 +1360,26 @@ class MainWindow(QMainWindow):
         })
 
     def _obter_contexto_api(self) -> dict:
-        base_url = API_BASE_URL
-        if self.api_client is not None and getattr(self.api_client, "base_url", ""):
-            base_url = self.api_client.base_url
-        return {
-            "base_url": base_url,
-            "api_key": self.api_key,
-            "token": self.token,
-        }
+        base_url = _normalizar_base_url(
+            getattr(self.api_client, "base_url", "")
+            or getattr(self, "api_base_url", "")
+            or os.getenv("DUSONO_API_URL")
+            or os.getenv("DUSONO_API_BASE_URL")
+            or API_BASE_URL
+        )
+        self.api_base_url = base_url
+        return {"base_url": base_url, "api_key": self.api_key, "token": self.token}
 
-    def _carregar_parceiro_api(self):
+    def _carregar_parceiro_api(self, forcar: bool = False):
+        agora = time.monotonic()
+        if not forcar and (agora - self._ultimo_sync_parceiro) < 15.0:
+            return
+
         if self.api_client is not None and hasattr(self.api_client, "obter_parceiro"):
             try:
                 dados = self.api_client.obter_parceiro()
                 if isinstance(dados, dict) and dados:
+                    self._ultimo_sync_parceiro = agora
                     self.set_parceiro_info(dados)
                     return
             except Exception:
@@ -1209,7 +1388,8 @@ class MainWindow(QMainWindow):
         if not self.api_key or not API_PARCEIRO_ENDPOINT:
             return
 
-        url = urljoin(API_BASE_URL.rstrip("/") + "/", API_PARCEIRO_ENDPOINT.lstrip("/"))
+        cfg = self._obter_contexto_api()
+        url = urljoin(cfg["base_url"].rstrip("/") + "/", API_PARCEIRO_ENDPOINT.lstrip("/"))
         headers = {"X-API-KEY": self.api_key}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -1221,48 +1401,57 @@ class MainWindow(QMainWindow):
             params["usuario"] = self.username
 
         try:
-            resp = requests.get(url, headers=headers, params=params, timeout=5)
+            resp = self._http.get(url, headers=headers, params=params, timeout=3.5)
             if resp.status_code != 200:
                 return
             payload = json.loads(resp.text)
             dados = payload.get("parceiro") if isinstance(payload, dict) and isinstance(payload.get("parceiro"), dict) else payload
             if isinstance(dados, dict) and dados:
+                self._ultimo_sync_parceiro = time.monotonic()
                 self.set_parceiro_info(dados)
         except Exception:
             pass
 
+    def _on_api_key_alterada(self, nova_key: str):
+        limpa = (nova_key or "").strip()
+        if not limpa:
+            return
+        self.api_key = limpa
+        if self.api_client is not None and hasattr(self.api_client, "api_key"):
+            try:
+                self.api_client.api_key = limpa
+            except Exception:
+                pass
+
     def reiniciar_sessao_sem_deslogar(self):
-        """Reinicia os módulos e sincroniza dados da API mantendo a sessão autenticada."""
-        self._carregar_parceiro_api()
+        """Sincroniza dados da API sem destruir/reimportar todos os módulos."""
+        if self._encerrando or self._navegando:
+            return
+        self._navegando = True
+        try:
+            with _CarregandoEscopo(self, "Sincronizando") as escopo:
+                self._carregar_parceiro_api(forcar=True)
+                self._atualizar_rodape()
 
-        # Remove páginas externas antigas mantendo 'home' e 'vendas_informativo'
-        for chave, widget in list(self._pages.items()):
-            if chave in ("home", "vendas_informativo"):
-                continue
-            idx = self.stack.indexOf(widget)
-            if idx != -1:
-                self.stack.removeWidget(widget)
-            widget.deleteLater()
-            del self._pages[chave]
+                for chave in ("produtos", "inventario", "acompanhar_pedidos"):
+                    widget = self._pages.get(chave)
+                    if widget is not None and hasattr(widget, "carregar_da_api"):
+                        escopo.atualizar(f"Sincronizando {chave}")
+                        try:
+                            widget.carregar_da_api(silencioso=True)
+                        except Exception:
+                            pass
 
-        self._link_modulos()
-        self.stack.setCurrentWidget(self.placeholder_page)
-        self._atualizar_rodape()
+                if hasattr(self, "vendas_informativo_page"):
+                    self.vendas_informativo_page.atualizar_dados(self.parceiro_info)
+                    if self.stack.currentWidget() is self.vendas_informativo_page:
+                        self.vendas_informativo_page.carregar_historico(forcar=True)
 
-        for chave in ("produtos", "inventario", "acompanhar_pedidos"):
-            widget = self._pages.get(chave)
-            if widget is not None and hasattr(widget, "carregar_da_api"):
-                try:
-                    widget.carregar_da_api(silencioso=True)
-                except Exception:
-                    pass
-
-        self.page_requested.emit("home")
-        QMessageBox.information(
-            self,
-            "Atualização concluída",
-            "Sistema reiniciado e dados sincronizados sem deslogar.",
-        )
+            self.stack.setCurrentWidget(self.placeholder_page)
+            self.page_requested.emit("home")
+        finally:
+            self.reset_loading()
+            self._navegando = False
 
     def _build_ui(self):
         central = QWidget()
@@ -1288,22 +1477,21 @@ class MainWindow(QMainWindow):
             lbl_logo.setFixedSize(170, 54)
 
         self._parceiro_box = self._build_parceiro_box()
-
         self._header_layout.addWidget(lbl_logo)
         self._header_layout.addSpacing(4)
         self._header_layout.addWidget(self._parceiro_box, 1)
 
         self.stack = QStackedWidget()
         center_path = resolve_first_existing(CENTER_IMAGE_CANDIDATES)
-        self.placeholder_page = HomeBannerPage(
-            center_path,
-            "Selecione uma opção no menu superior."
-        )
+        self.placeholder_page = HomeBannerPage(center_path, "Selecione uma opção no menu superior.")
         self._pages["home"] = self.placeholder_page
         self.stack.addWidget(self.placeholder_page)
 
-        self.vendas_informativo_page = VendasInformativoPage(api_context_getter=self._obter_contexto_api)
-        self.vendas_informativo_page.atualizar_solicitado.connect(self._carregar_parceiro_api)
+        self.vendas_informativo_page = VendasInformativoPage(
+            api_context_getter=self._obter_contexto_api,
+            http_session=self._http,
+        )
+        self.vendas_informativo_page.atualizar_solicitado.connect(lambda: self._carregar_parceiro_api(forcar=True))
         self.vendas_informativo_page.abrir_novo_pedido_solicitado.connect(lambda: self._navigate("criar_pedido"))
         self.vendas_informativo_page.abrir_acompanhar_solicitado.connect(lambda: self._navigate("acompanhar_pedidos"))
         self.vendas_informativo_page.atualizar_dados(self.parceiro_info)
@@ -1313,15 +1501,19 @@ class MainWindow(QMainWindow):
         footer.setObjectName("footer")
         footer_layout = QHBoxLayout(footer)
         footer_layout.setContentsMargins(18, 8, 18, 8)
+        footer_layout.setSpacing(12)
 
         self.lbl_saudacao = QLabel()
         self.lbl_saudacao.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 12px; font-weight: 600;")
+
+        self.loading_footer = ZZLoadingWidget("Carregando", footer)
 
         self.lbl_data = QLabel()
         self.lbl_data.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 12px;")
 
         footer_layout.addWidget(self.lbl_saudacao)
         footer_layout.addStretch()
+        footer_layout.addWidget(self.loading_footer)
         footer_layout.addWidget(self.lbl_data)
 
         layout.addWidget(header)
@@ -1338,140 +1530,103 @@ class MainWindow(QMainWindow):
             except TypeError:
                 return cls()
 
-    def _link_modulos(self):
-        produtos_cls = _load_module_widget(
-            resolve_first_existing(PRODUTOS_CANDIDATES),
-            "produtos_module",
-            ("ProdutosPage",),
-        )
-        if produtos_cls is not None:
-            produtos_page = self._instanciar_modulo(
-                produtos_cls,
-                api_client=self.api_client,
-                auto_carregar=False,
-            )
-            self.register_page("produtos", produtos_page)
+    def _carregar_modulo_lazy(self, key: str) -> QWidget | None:
+        if key in self._pages:
+            return self._pages[key]
 
-        acompanhar_cls = _load_module_widget(
-            resolve_first_existing(ACOMPANHAR_PEDIDOS_CANDIDATES),
-            "acompanhar_pedidos_module",
-            ("AcompanharPedidosPage",),
-        )
-        acompanhar_page = (
-            self._instanciar_modulo(acompanhar_cls, api_client=self.api_client)
-            if acompanhar_cls else None
-        )
-        if acompanhar_page is not None:
-            self.register_page("acompanhar_pedidos", acompanhar_page)
-            if hasattr(acompanhar_page, "adicionar_pedido"):
-                self.pedido_criado.connect(acompanhar_page.adicionar_pedido)
+        spec = MODULE_SPECS.get(key)
+        if not spec:
+            return None
 
-        pedido_cls = _load_module_widget(
-            resolve_first_existing(NOVO_PEDIDO_CANDIDATES),
-            "novo_pedido_module",
-            ("CriarPedidoPage", "NovoPedidoPage", "NovoPedidoWidget"),
-        )
-        if pedido_cls is not None:
+        candidates, mod_name, class_names = spec
+        cls = _load_module_widget(candidates, mod_name, class_names)
+        if cls is None:
+            return None
+
+        cfg = self._obter_contexto_api()
+        if self.api_client is not None and hasattr(self.api_client, "base_url") and not getattr(self.api_client, "base_url", ""):
+            try:
+                self.api_client.base_url = cfg["base_url"]
+            except Exception:
+                pass
+
+        if key == "produtos":
+            page = self._instanciar_modulo(cls, api_client=self.api_client, auto_carregar=False)
+        elif key == "criar_pedido":
             page = self._instanciar_modulo(
-                pedido_cls,
+                cls,
                 loja_info=self.parceiro_info,
                 parceiro_info=self.parceiro_info,
                 api_client=self.api_client,
             )
             if hasattr(page, "pedido_criado"):
                 page.pedido_criado.connect(self.pedido_criado.emit)
-            self.register_page("criar_pedido", page)
-
-        inventario_cls = _load_module_widget(
-            resolve_first_existing(INVENTARIO_CANDIDATES),
-            "inventario_module",
-            ("InventarioPage",),
-        )
-        if inventario_cls is not None:
-            inventario_page = self._instanciar_modulo(
-                inventario_cls,
-                api_client=self.api_client,
-            )
-            if hasattr(inventario_page, "acerto_concluido"):
-                inventario_page.acerto_concluido.connect(lambda _r: self._carregar_parceiro_api())
-            self.register_page("inventario", inventario_page)
-
-        perfil_cls = _load_module_widget(
-            resolve_first_existing(PERFIL_CANDIDATES),
-            "perfil_module",
-            ("PerfilPage",),
-        )
-        if perfil_cls is not None:
-            perfil_page = self._instanciar_modulo(
-                perfil_cls,
+        elif key == "acompanhar_pedidos":
+            page = self._instanciar_modulo(cls, api_client=self.api_client)
+            if hasattr(page, "adicionar_pedido"):
+                self.pedido_criado.connect(page.adicionar_pedido)
+        elif key == "inventario":
+            page = self._instanciar_modulo(cls, api_client=self.api_client)
+            if hasattr(page, "acerto_concluido"):
+                page.acerto_concluido.connect(lambda _r: self._carregar_parceiro_api(forcar=True))
+        elif key == "editar_perfil":
+            page = self._instanciar_modulo(
+                cls,
                 username=self.username,
                 parceiro_info=self.parceiro_info,
                 api_client=self.api_client,
             )
-            self.register_page("editar_perfil", perfil_page)
+            if hasattr(page, "api_key_alterada"):
+                page.api_key_alterada.connect(self._on_api_key_alterada)
+        else:
+            page = self._instanciar_modulo(cls, api_client=self.api_client)
 
-        try:
-            self.pedido_criado.disconnect(self._carregar_parceiro_api)
-        except Exception:
-            pass
-        self.pedido_criado.connect(lambda _p: self._carregar_parceiro_api())
+        self.register_page(key, page)
+        return page
 
     def register_page(self, key: str, widget: QWidget):
-        """Registra uma tela externa no QStackedWidget pela chave do menu."""
         self._pages[key] = widget
         if self.stack.indexOf(widget) == -1:
             self.stack.addWidget(widget)
 
     def _navigate(self, key: str):
-        widget = self._pages.get(key)
-        if widget is None and key in (
-            "produtos", "criar_pedido", "acompanhar_pedidos", "inventario", "editar_perfil"
-        ):
-            self._link_modulos()
-            widget = self._pages.get(key)
+        if self._navegando or self._encerrando:
+            return
+        self._navegando = True
+        try:
+            with _CarregandoEscopo(self, f"Abrindo {key.replace('_', ' ')}") as escopo:
+                widget = self._carregar_modulo_lazy(key)
+                if widget is not None:
+                    if self.stack.currentWidget() is not widget:
+                        self.stack.setCurrentWidget(widget)
+                    if key in ("home", "criar_pedido", "acompanhar_pedidos", "vendas_informativo"):
+                        escopo.atualizar("Sincronizando loja")
+                        self._carregar_parceiro_api(forcar=False)
+                    if key == "vendas_informativo" and hasattr(widget, "atualizar_dados"):
+                        widget.atualizar_dados(self.parceiro_info)
+                        widget.carregar_historico(forcar=False)
+                    if key == "produtos" and self.api_client is not None and hasattr(widget, "carregar_da_api"):
+                        if not getattr(widget, "_carregado_inicial", False):
+                            escopo.atualizar("Carregando produtos")
+                            try:
+                                widget.carregar_da_api(silencioso=True)
+                            finally:
+                                setattr(widget, "_carregado_inicial", True)
+                    elif key == "inventario" and self.api_client is not None and hasattr(widget, "carregar_da_api"):
+                        if not getattr(widget, "_carregado_inicial", False):
+                            escopo.atualizar("Carregando inventário")
+                            try:
+                                widget.carregar_da_api(silencioso=True)
+                            finally:
+                                setattr(widget, "_carregado_inicial", True)
+                elif key in MODULE_SPECS:
+                    caminho = resolve_first_existing(MODULE_SPECS[key][0])
+                    QMessageBox.warning(self, "Arquivo não encontrado", f"Não foi possível localizar '{caminho}'.")
 
-        if widget is not None:
-            self.stack.setCurrentWidget(widget)
-            if key in ("home", "criar_pedido", "acompanhar_pedidos", "vendas_informativo"):
-                self._carregar_parceiro_api()
-            if key == "vendas_informativo" and hasattr(widget, "atualizar_dados"):
-                widget.atualizar_dados(self.parceiro_info)
-                widget.carregar_historico()
-            if key == "produtos" and self.api_client is not None and hasattr(widget, "carregar_da_api"):
-                widget.carregar_da_api(silencioso=True)
-            elif key == "inventario" and self.api_client is not None and hasattr(widget, "carregar_da_api"):
-                widget.carregar_da_api(silencioso=True)
-        elif key == "produtos":
-            QMessageBox.warning(
-                self,
-                "Arquivo não encontrado",
-                f"Não foi possível localizar '{resolve_first_existing(PRODUTOS_CANDIDATES)}'."
-            )
-        elif key == "criar_pedido":
-            QMessageBox.warning(
-                self,
-                "Arquivo não encontrado",
-                f"Não foi possível localizar '{resolve_first_existing(NOVO_PEDIDO_CANDIDATES)}'."
-            )
-        elif key == "acompanhar_pedidos":
-            QMessageBox.warning(
-                self,
-                "Arquivo não encontrado",
-                f"Não foi possível localizar '{resolve_first_existing(ACOMPANHAR_PEDIDOS_CANDIDATES)}'."
-            )
-        elif key == "inventario":
-            QMessageBox.warning(
-                self,
-                "Arquivo não encontrado",
-                f"Não foi possível localizar '{resolve_first_existing(INVENTARIO_CANDIDATES)}'."
-            )
-        elif key == "editar_perfil":
-            QMessageBox.warning(
-                self,
-                "Arquivo não encontrado",
-                f"Não foi possível localizar '{resolve_first_existing(PERFIL_CANDIDATES)}'."
-            )
-        self.page_requested.emit(key)
+            self.page_requested.emit(key)
+        finally:
+            self.reset_loading()
+            self._navegando = False
 
     def _atualizar_rodape(self):
         agora = QDateTime.currentDateTime()
@@ -1480,11 +1635,18 @@ class MainWindow(QMainWindow):
         self.lbl_saudacao.setText(f"{saudacao}, {responsavel}.")
         self.lbl_data.setText(formatar_data_pt(agora))
 
-    def _limpar_sessao(self):
+    def _parar_timers(self):
+        if hasattr(self, "_loading_watchdog") and self._loading_watchdog.isActive():
+            self._loading_watchdog.stop()
+        if hasattr(self, "loading_footer"):
+            self.loading_footer.parar()
         if hasattr(self, "_timer_rodape") and self._timer_rodape.isActive():
             self._timer_rodape.stop()
         if hasattr(self, "placeholder_page") and hasattr(self.placeholder_page, "stop_animation"):
             self.placeholder_page.stop_animation()
+
+    def _limpar_sessao(self):
+        self._parar_timers()
 
         if self.api_client is not None:
             for attr in ("token", "api_key", "_token", "_api_key"):
@@ -1496,14 +1658,17 @@ class MainWindow(QMainWindow):
             if hasattr(self.api_client, "_parceiro"):
                 self.api_client._parceiro = {}
 
+        try:
+            self._http.close()
+        except Exception:
+            pass
+
         self.token = ""
         self.api_key = ""
         self.api_client = None
         self.parceiro_info = {**PARCEIRO_PADRAO}
 
-    def _encerrar_sistema(self):
-        if self._encerrando_sessao:
-            return
+    def _confirmar_saida(self) -> bool:
         resposta = QMessageBox.question(
             self,
             "Confirmar saída",
@@ -1511,44 +1676,60 @@ class MainWindow(QMainWindow):
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
-        if resposta != QMessageBox.Yes:
+        return resposta == QMessageBox.Yes
+
+    def _fechar_outras_janelas(self, app: QApplication):
+        app.setProperty("active_main_window", None)
+        app.setProperty("active_login_window", None)
+        for w in list(app.topLevelWidgets()):
+            if w is not self:
+                w.close()
+
+    def _encerrar_sistema(self):
+        if self._encerrando or self._sair_definitivo:
+            return
+        if not self._confirmar_saida():
             return
 
-        self._encerrando_sessao = True
-        self._sair_sem_confirmar = True
+        self._sair_definitivo = True
+        self._encerrando = True
         self._limpar_sessao()
-        super().close()
-
         app = QApplication.instance()
         if app is not None:
-            app.setProperty("active_main_window", None)
-            app.setProperty("active_login_window", None)
+            self._fechar_outras_janelas(app)
+        super().close()
+        if app is not None:
             app.quit()
 
-        # Garante encerramento do processo Python mesmo se algum módulo/thread ficar pendente
-        QTimer.singleShot(50, lambda: os._exit(0))
-
     def closeEvent(self, event):
-        if self._sair_sem_confirmar:
-            self._sair_sem_confirmar = False
+        if not self._encerrando and not self._sair_definitivo:
+            if not self._confirmar_saida():
+                event.ignore()
+                return
+            self._sair_definitivo = True
+            self._encerrando = True
             self._limpar_sessao()
-            super().closeEvent(event)
-            return
-
-        event.ignore()
-        self._encerrar_sistema()
+            app = QApplication.instance()
+            if app is not None:
+                self._fechar_outras_janelas(app)
+                QTimer.singleShot(0, app.quit)
+        else:
+            self._parar_timers()
+        super().closeEvent(event)
 
     def _logout(self):
-        self._sair_sem_confirmar = True
+        if self._encerrando:
+            return
+        self._encerrando = True
+        self._sair_definitivo = True
         self._limpar_sessao()
         self.logout_requested.emit()
         self.close()
 
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)
 
-    # Bloqueia execução direta sem passar pelo fluxo de login
     home_path = Path(__file__).resolve().parent.parent / "home.pyw"
     if not home_path.exists():
         home_path = Path(__file__).resolve().parent / "home.pyw"

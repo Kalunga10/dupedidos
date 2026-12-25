@@ -32,7 +32,7 @@ COLOR_WHITE = "#FFFFFF"
 COLOR_BORDER = "#CBD5E1"
 COLOR_ERROR = "#DC2626"
 
-API_LOGIN_URL = os.getenv(
+DEFAULT_API_LOGIN_URL = os.getenv(
     "DUSONO_API_LOGIN_URL",
     "http://127.0.0.1:8000/api/v1/login",
 )
@@ -65,6 +65,26 @@ LOGO_MAX_HEIGHT = 96
 LOGO_GLOW_ENABLED = True
 
 
+def normalize_login_url(url: str) -> str:
+    clean = (url or "").strip().rstrip("/")
+    if not clean:
+        return DEFAULT_API_LOGIN_URL
+    if clean.endswith("/api/v1/login"):
+        return clean
+    if clean.endswith("/api/v1"):
+        return f"{clean}/login"
+    return f"{clean}/api/v1/login"
+
+
+def _sync_api_env_vars(login_url: str) -> str:
+    normalized = normalize_login_url(login_url)
+    base_url = normalized.rsplit("/api/v1/login", 1)[0].rstrip("/")
+    os.environ["DUSONO_API_LOGIN_URL"] = normalized
+    os.environ["DUSONO_API_URL"] = base_url
+    os.environ["DUSONO_API_BASE_URL"] = base_url
+    return base_url
+
+
 class DusonoApiClient:
     def __init__(
         self,
@@ -75,7 +95,8 @@ class DusonoApiClient:
         perfil: str = "logista",
         papel: str = "",
     ):
-        self.base_url = base_url.rsplit("/api/v1/login", 1)[0].rstrip("/")
+        normalized = normalize_login_url(base_url)
+        self.base_url = normalized.rsplit("/api/v1/login", 1)[0].rstrip("/")
         self.api_key = (api_key or "").strip()
         self.token = token
         self.perfil = perfil
@@ -167,6 +188,7 @@ def _build_main_window(
     username: str,
     token: str,
     api_key: str,
+    api_url: str,
     data: dict,
     perfil_solicitado: str = "logista",
 ):
@@ -187,8 +209,11 @@ def _build_main_window(
     cliente = data.get("cliente", "") if isinstance(data, dict) else ""
     usuario_info = data.get("usuario") if isinstance(data, dict) else None
 
+    normalized_login_url = normalize_login_url(api_url)
+    base_url = _sync_api_env_vars(normalized_login_url)
+
     api_client = DusonoApiClient(
-        API_LOGIN_URL,
+        normalized_login_url,
         api_key=api_key,
         token=token,
         parceiro=parceiro,
@@ -200,6 +225,9 @@ def _build_main_window(
         "username": username,
         "token": token,
         "api_key": api_key,
+        "api_url": normalized_login_url,
+        "base_url": base_url,
+        "api_base_url": base_url,
         "parceiro": parceiro,
         "parceiro_info": parceiro,
         "cliente": cliente,
@@ -381,11 +409,12 @@ class ShimmerLogoLabel(QWidget):
 class LoginWorker(QThread):
     finished = Signal(bool, str, dict)
 
-    def __init__(self, username, password, api_key, perfil="logista"):
+    def __init__(self, username, password, api_key, api_url=DEFAULT_API_LOGIN_URL, perfil="logista"):
         super().__init__()
         self.username = (username or "").strip()
         self.password = password or ""
         self.api_key = (api_key or "").strip()
+        self.api_url = normalize_login_url(api_url)
         self.perfil = "fabrica" if (perfil or "").strip().lower() == "fabrica" else "logista"
 
     def run(self):
@@ -405,8 +434,8 @@ class LoginWorker(QThread):
                 "X-API-KEY": self.api_key,
             }
 
-            if "sua-api.com.br" not in API_LOGIN_URL:
-                response = requests.post(API_LOGIN_URL, json=payload, headers=headers, timeout=10)
+            if "sua-api.com.br" not in self.api_url:
+                response = requests.post(self.api_url, json=payload, headers=headers, timeout=10)
                 if response.status_code == 200:
                     try:
                         body = response.json()
@@ -441,20 +470,21 @@ class LoginWorker(QThread):
             self.finished.emit(False, f"Erro de conexão com a API:\n{str(e)}", {})
 
 
-# --- FORMULÁRIO EM SUSPENSÃO (MODAL) PARA INFORMAR A KEY ---
+# --- FORMULÁRIO EM SUSPENSÃO (MODAL) PARA INFORMAR KEY E URL ---
 class ApiKeyDialog(QDialog):
-    def __init__(self, current_key="", perfil="logista", parent=None):
+    def __init__(self, current_key="", current_url=DEFAULT_API_LOGIN_URL, perfil="logista", parent=None):
         super().__init__(parent)
         self.perfil = "fabrica" if (perfil or "").strip().lower() == "fabrica" else "logista"
         self.setWindowTitle(
-            "Configurar API Key — Fábrica" if self.perfil == "fabrica" else "Configurar API Key"
+            "Configurar API / Key — Fábrica" if self.perfil == "fabrica" else "Configurar API / Key"
         )
-        self.setFixedSize(420, 230)
+        self.setFixedSize(460, 305)
         self.setWindowFlags(
             Qt.Dialog | Qt.CustomizeWindowHint | Qt.WindowTitleHint | Qt.WindowCloseButtonHint
         )
         self.setModal(True)
         self.api_key = (current_key or "").strip()
+        self.api_url = normalize_login_url(current_url)
         self._build_ui()
 
     def _build_ui(self):
@@ -471,6 +501,11 @@ class ApiKeyDialog(QDialog):
             QLabel#desc {{
                 color: {COLOR_TEXT_MUTED};
                 font-size: 12px;
+            }}
+            QLabel#fieldLabel {{
+                color: {COLOR_TEXT};
+                font-size: 12px;
+                font-weight: bold;
             }}
             QLineEdit {{
                 background-color: #F8FAFC;
@@ -511,21 +546,29 @@ class ApiKeyDialog(QDialog):
         """)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(12)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(10)
 
-        lbl_title = QLabel("Chave de Acesso (API Key)")
+        lbl_title = QLabel("Conexão com a API (URL e Key)")
         lbl_title.setObjectName("title")
 
         desc_txt = (
-            "Informe a chave de fábrica (conferente ou gerente) para autenticar este terminal."
+            "Informe a URL base (ou /api/v1/login) e a chave de fábrica para este terminal."
             if self.perfil == "fabrica"
-            else "Informe a chave fornecida para autenticar este terminal na API da Du'sono."
+            else "Informe a URL da API (local ou Render) e a chave fornecida para este terminal."
         )
         lbl_desc = QLabel(desc_txt)
         lbl_desc.setObjectName("desc")
         lbl_desc.setWordWrap(True)
 
+        lbl_url = QLabel("URL da API")
+        lbl_url.setObjectName("fieldLabel")
+        self.input_url = QLineEdit()
+        self.input_url.setPlaceholderText("Ex: https://dupedidos.onrender.com ou http://127.0.0.1:8000")
+        self.input_url.setText(self.api_url)
+
+        lbl_key = QLabel("Chave de Acesso (API Key)")
+        lbl_key.setObjectName("fieldLabel")
         key_row = QHBoxLayout()
         key_row.setSpacing(6)
         self.input_key = QLineEdit()
@@ -546,25 +589,35 @@ class ApiKeyDialog(QDialog):
         btn_cancel.setCursor(QCursor(Qt.PointingHandCursor))
         btn_cancel.clicked.connect(self.reject)
 
-        btn_save = QPushButton("Salvar Key")
+        btn_save = QPushButton("Salvar")
         btn_save.setObjectName("btnSave")
         btn_save.setCursor(QCursor(Qt.PointingHandCursor))
-        btn_save.clicked.connect(self._save_key)
+        btn_save.clicked.connect(self._save_config)
 
         btn_layout.addWidget(btn_cancel)
         btn_layout.addWidget(btn_save)
 
         layout.addWidget(lbl_title)
         layout.addWidget(lbl_desc)
+        layout.addWidget(lbl_url)
+        layout.addWidget(self.input_url)
+        layout.addWidget(lbl_key)
         layout.addLayout(key_row)
         layout.addStretch()
         layout.addLayout(btn_layout)
 
-    def _save_key(self):
+    def _save_config(self):
         key = self.input_key.text().strip()
+        raw_url = self.input_url.text().strip()
+        if not raw_url:
+            QMessageBox.warning(self, "Atenção", "A URL da API não pode ficar vazia.")
+            return
+        if not raw_url.startswith(("http://", "https://")):
+            raw_url = f"https://{raw_url}"
         if not key:
             QMessageBox.warning(self, "Atenção", "A API Key não pode ficar vazia.")
             return
+        self.api_url = normalize_login_url(raw_url)
         self.api_key = key
         self.accept()
 
@@ -578,6 +631,7 @@ class LoginWindow(QWidget):
         norm_profile = (initial_profile or "logista").strip().lower()
         self.initial_profile = "fabrica" if norm_profile in ("fabrica", "fábrica") else "logista"
         self.api_key = ""
+        self.api_url = DEFAULT_API_LOGIN_URL
         self.worker = None
         self.main_window = None
         self._login_succeeded = False
@@ -592,25 +646,40 @@ class LoginWindow(QWidget):
         )
 
         self._build_ui()
-        self._load_api_key_for_profile()
+        self._load_config_for_profile()
         self._update_key_status()
 
     def _settings_key_name(self) -> str:
         return "api_key_fabrica" if self._current_profile() == "fabrica" else "api_key_logista"
 
-    def _load_api_key_for_profile(self):
-        key_name = self._settings_key_name()
-        value = str(self.settings.value(key_name, "") or "").strip()
-        if not value and self._current_profile() == "logista":
-            value = str(self.settings.value("api_key", "") or "").strip()
-        self.api_key = value
+    def _settings_url_name(self) -> str:
+        return "api_url_fabrica" if self._current_profile() == "fabrica" else "api_url_logista"
 
-    def _save_api_key_for_profile(self, key: str):
-        clean = (key or "").strip()
-        self.api_key = clean
-        self.settings.setValue(self._settings_key_name(), clean)
+    def _load_config_for_profile(self):
+        key_name = self._settings_key_name()
+        key_val = str(self.settings.value(key_name, "") or "").strip()
+        if not key_val and self._current_profile() == "logista":
+            key_val = str(self.settings.value("api_key", "") or "").strip()
+        self.api_key = key_val
+
+        url_name = self._settings_url_name()
+        url_val = str(self.settings.value(url_name, "") or "").strip()
+        if not url_val:
+            url_val = str(self.settings.value("api_url", "") or "").strip()
+        self.api_url = normalize_login_url(url_val or DEFAULT_API_LOGIN_URL)
+        _sync_api_env_vars(self.api_url)
+
+    def _save_config_for_profile(self, key: str, url: str):
+        clean_key = (key or "").strip()
+        clean_url = normalize_login_url(url)
+        self.api_key = clean_key
+        self.api_url = clean_url
+        self.settings.setValue(self._settings_key_name(), clean_key)
+        self.settings.setValue(self._settings_url_name(), clean_url)
+        self.settings.setValue("api_url", clean_url)
         if self._current_profile() == "logista":
-            self.settings.setValue("api_key", clean)
+            self.settings.setValue("api_key", clean_key)
+        _sync_api_env_vars(clean_url)
 
     def _resolve_logo_path(self) -> Path:
         path = Path(LOGO_PATH)
@@ -806,7 +875,7 @@ class LoginWindow(QWidget):
         self.lbl_key_status = QLabel()
         self.lbl_key_status.setObjectName("statusLabel")
 
-        self.btn_key = QPushButton("🔑 Informar Key")
+        self.btn_key = QPushButton("🔑 Informar Key / URL")
         self.btn_key.setObjectName("btnKey")
         self.btn_key.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_key.clicked.connect(self.open_key_dialog)
@@ -889,25 +958,31 @@ class LoginWindow(QWidget):
     def _on_profile_changed(self):
         self.lbl_feedback.setText("")
         self._apply_profile_labels()
-        self._load_api_key_for_profile()
+        self._load_config_for_profile()
         self._update_key_status()
 
     def _update_key_status(self):
         perfil_txt = "Fábrica" if self._current_profile() == "fabrica" else "Logista"
+        host = self.api_url.replace("https://", "").replace("http://", "").split("/")[0]
         if self.api_key:
-            self.lbl_key_status.setText(f"● API Key ({perfil_txt}) configurada")
+            self.lbl_key_status.setText(f"● {perfil_txt} OK · {host}")
             self.lbl_key_status.setStyleSheet("color: #16A34A; font-size: 12px; font-weight: bold;")
-            self.btn_key.setText("Alterar Key")
+            self.btn_key.setText("Alterar Key / URL")
         else:
-            self.lbl_key_status.setText(f"● API Key ({perfil_txt}) pendente")
+            self.lbl_key_status.setText(f"● Key pendente · {host}")
             self.lbl_key_status.setStyleSheet(f"color: {COLOR_ERROR}; font-size: 12px; font-weight: bold;")
-            self.btn_key.setText("🔑 Informar Key")
+            self.btn_key.setText("🔑 Informar Key / URL")
 
     def open_key_dialog(self):
         perfil = self._current_profile()
-        dialog = ApiKeyDialog(current_key=self.api_key, perfil=perfil, parent=self)
+        dialog = ApiKeyDialog(
+            current_key=self.api_key,
+            current_url=self.api_url,
+            perfil=perfil,
+            parent=self,
+        )
         if dialog.exec() == QDialog.Accepted:
-            self._save_api_key_for_profile(dialog.api_key)
+            self._save_config_for_profile(dialog.api_key, dialog.api_url)
             self._update_key_status()
             self.lbl_feedback.setText("")
 
@@ -935,6 +1010,7 @@ class LoginWindow(QWidget):
             self.lbl_feedback.setText("Por favor, preencha usuário e senha.")
             return
 
+        _sync_api_env_vars(self.api_url)
         self.lbl_feedback.setText("")
         self.btn_login.setEnabled(False)
         self.btn_login.setText("AUTENTICANDO...")
@@ -943,7 +1019,13 @@ class LoginWindow(QWidget):
             self.worker.quit()
             self.worker.wait(1500)
 
-        self.worker = LoginWorker(username, password, self.api_key, perfil=perfil)
+        self.worker = LoginWorker(
+            username,
+            password,
+            self.api_key,
+            api_url=self.api_url,
+            perfil=perfil,
+        )
         self.worker.finished.connect(self.on_login_finished)
         self.worker.start()
 
@@ -983,6 +1065,7 @@ class LoginWindow(QWidget):
                 username=username,
                 token=token,
                 api_key=self.api_key,
+                api_url=self.api_url,
                 data=payload,
                 perfil_solicitado=perfil_retornado,
             )

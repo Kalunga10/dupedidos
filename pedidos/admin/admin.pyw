@@ -25,7 +25,12 @@ COLOR_BG = "#F4F6FA"
 COLOR_WHITE = "#FFFFFF"
 COLOR_BORDER = "#CBD5E1"
 
-API_BASE_URL = os.getenv("DUSONO_API_BASE_URL", "http://127.0.0.1:8000")
+DEFAULT_API_BASE_URL = "http://127.0.0.1:8000"
+API_BASE_URL = (
+    os.getenv("DUSONO_API_URL")
+    or os.getenv("DUSONO_API_BASE_URL")
+    or DEFAULT_API_BASE_URL
+).strip()
 API_PARCEIROS_ENDPOINT = os.getenv("DUSONO_API_PARCEIROS_ENDPOINT", "/api/v1/parceiros")
 API_VENDAS_ENDPOINT = os.getenv("DUSONO_API_VENDAS_ENDPOINT", "/api/v1/vendas-diarias")
 API_PEDIDOS_ENDPOINT = os.getenv("DUSONO_API_PEDIDOS_ENDPOINT", "/api/v1/pedidos")
@@ -59,6 +64,208 @@ MESES_PT = [
     (11, "Novembro"),
     (12, "Dezembro"),
 ]
+
+
+class ZParticle:
+    def __init__(self, glyph: str, x: float, y: float, speed: float, size: int,
+                 phase: float, amp: float, rotation: float, life: float, max_life: float):
+        self.glyph = glyph
+        self.x = x
+        self.y = y
+        self.speed = speed
+        self.size = size
+        self.phase = phase
+        self.amp = amp
+        self.rotation = rotation
+        self.life = life
+        self.max_life = max_life
+
+
+class ZZZZLoadingWidget(QWidget):
+    """Indicador de carregamento compacto no estilo 'ZZzzzZZZZ'."""
+
+    def __init__(self, texto: str = "Carregando", parent=None):
+        super().__init__(parent)
+        self._texto = texto
+        self._time = 0.0
+        self._rng = random.Random(108)
+        self._particles: list[ZParticle] = []
+        self._spawn_acc = 0.0
+
+        self.setFixedHeight(32)
+        self.setMinimumWidth(220)
+        self.setVisible(False)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(24)
+        self._timer.timeout.connect(self._step)
+
+        for i in range(6):
+            self._particles.append(self._make_particle(progress=i / 6.0))
+
+    def _make_particle(self, progress: float = 0.0) -> ZParticle:
+        glyph = self._rng.choice(["ZZ", "zzz", "ZZZZ", "z", "Z"])
+        size = 13 if glyph == "ZZZZ" else (11 if glyph in ("ZZ", "zzz") else 9)
+        max_life = self._rng.uniform(1.1, 1.8)
+        life = progress * max_life
+        base_x = self._rng.uniform(122.0, 206.0)
+        y = 26.0 - life * 13.0
+        return ZParticle(
+            glyph=glyph,
+            x=base_x,
+            y=y,
+            speed=self._rng.uniform(11.0, 17.0),
+            size=size,
+            phase=self._rng.uniform(0.0, math.tau),
+            amp=self._rng.uniform(2.5, 6.0),
+            rotation=self._rng.uniform(-14.0, 12.0),
+            life=life,
+            max_life=max_life,
+        )
+
+    def iniciar(self, texto: str = "Carregando"):
+        self._texto = texto
+        self.setVisible(True)
+        if not self._timer.isActive():
+            self._timer.start()
+        self.update()
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+
+    def parar(self):
+        if self._timer.isActive():
+            self._timer.stop()
+        self.setVisible(False)
+
+    def _step(self):
+        dt = 0.024
+        self._time += dt
+        self._spawn_acc += dt
+
+        if self._spawn_acc >= 0.24 and len(self._particles) < 10:
+            self._spawn_acc = 0.0
+            self._particles.append(self._make_particle(progress=0.0))
+
+        vivos = []
+        for p in self._particles:
+            p.life += dt
+            p.y -= p.speed * dt
+            p.x += dt * 7.5
+            if p.life < p.max_life:
+                vivos.append(p)
+        self._particles = vivos
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 9.0, 9.0)
+        painter.fillPath(path, QColor(COLOR_PRIMARY_LIGHT))
+        painter.setPen(QPen(QColor("#C7D2FE"), 1.0))
+        painter.drawPath(path)
+
+        font_lbl = QFont("Segoe UI", 9, QFont.Bold)
+        painter.setFont(font_lbl)
+        painter.setPen(QColor(COLOR_PRIMARY))
+        painter.drawText(QRectF(10, 0, 112, rect.height()), Qt.AlignVCenter | Qt.AlignLeft, self._texto)
+
+        for p in self._particles:
+            t = p.life / p.max_life
+            if t < 0.2:
+                alpha = t / 0.2
+            elif t > 0.75:
+                alpha = max(0.0, (1.0 - t) / 0.25)
+            else:
+                alpha = 1.0
+
+            wave_y = p.y + math.sin(self._time * 6.0 + p.phase) * 2.2
+            x = min(rect.right() - 50.0, max(116.0, p.x + math.cos(self._time * 4.5 + p.phase) * p.amp))
+
+            font_z = QFont("Segoe UI", p.size, QFont.Bold)
+            painter.save()
+            painter.translate(QPointF(x, wave_y))
+            painter.rotate(p.rotation + math.sin(self._time * 5.0 + p.phase) * 6.0)
+            painter.setFont(font_z)
+
+            glow = QColor(COLOR_WHITE)
+            glow.setAlphaF(alpha * 0.85)
+            painter.setPen(QPen(glow, 2.5))
+            painter.drawText(QPointF(0, 0), p.glyph)
+
+            fg = QColor(COLOR_PRIMARY)
+            fg.setAlphaF(alpha * 0.95)
+            painter.setPen(fg)
+            painter.drawText(QPointF(0, 0), p.glyph)
+            painter.restore()
+
+        painter.end()
+
+
+class _CarregandoEscopo:
+    """Ativa cursor de espera, animação ZZzzzZZZZ e mensagem de status entre requisições."""
+
+    def __init__(self, janela: QMainWindow | None, mensagem: str = "Carregando..."):
+        self._janela = janela if isinstance(janela, AdminMainWindow) else None
+        self._mensagem = mensagem
+        self._cursor_aplicado = False
+
+    def __enter__(self):
+        app = QApplication.instance()
+        if app is not None:
+            app.setOverrideCursor(QCursor(Qt.WaitCursor))
+            self._cursor_aplicado = True
+        if self._janela is not None:
+            self._janela.set_loading(True, self._mensagem)
+        if app is not None:
+            app.processEvents()
+        return self
+
+    def atualizar(self, mensagem: str):
+        self._mensagem = mensagem
+        if self._janela is not None:
+            self._janela.set_loading(True, mensagem)
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._janela is not None:
+            self._janela.set_loading(False)
+        if self._cursor_aplicado:
+            app = QApplication.instance()
+            if app is not None:
+                app.restoreOverrideCursor()
+                app.processEvents()
+
+
+def _janela_admin_de(widget: QWidget | None) -> "AdminMainWindow | None":
+    atual = widget
+    while atual is not None:
+        if isinstance(atual, AdminMainWindow):
+            return atual
+        atual = atual.parentWidget()
+    return None
+
+
+def _normalizar_base_url(url: str | None) -> str:
+    texto = (url or "").strip()
+    if not texto:
+        texto = (
+            os.getenv("DUSONO_API_URL")
+            or os.getenv("DUSONO_API_BASE_URL")
+            or API_BASE_URL
+            or DEFAULT_API_BASE_URL
+        ).strip()
+    texto = texto.rstrip("/")
+    for sufixo in ("/api/v1/login", "/api/v1"):
+        if texto.endswith(sufixo):
+            texto = texto[: -len(sufixo)].rstrip("/")
+            break
+    return texto or DEFAULT_API_BASE_URL
 
 
 def _carregar_pagina_externa(modulo_nome: str, classe_nome: str, arquivos: list[str]):
@@ -210,21 +417,6 @@ def _normalizar_registro_venda(item: dict) -> dict:
         "quantidade": int(item.get("quantidade") or 0),
         "observacao": str(item.get("observacao") or "").strip(),
     }
-
-
-class ZParticle:
-    def __init__(self, glyph: str, x: float, y: float, speed: float, size: int,
-                 phase: float, amp: float, rotation: float, life: float, max_life: float):
-        self.glyph = glyph
-        self.x = x
-        self.y = y
-        self.speed = speed
-        self.size = size
-        self.phase = phase
-        self.amp = amp
-        self.rotation = rotation
-        self.life = life
-        self.max_life = max_life
 
 
 class AdminBannerPage(QFrame):
@@ -584,7 +776,7 @@ class AdminVendasFallbackPage(QFrame):
     def _ctx(self) -> dict:
         ctx = self._api_context_getter() if callable(self._api_context_getter) else {}
         ctx = ctx or {}
-        base_url = (ctx.get("base_url") or API_BASE_URL).strip()
+        base_url = _normalizar_base_url(ctx.get("base_url"))
         headers = {"Content-Type": "application/json"}
         if ctx.get("api_key"):
             headers["X-API-KEY"] = str(ctx["api_key"]).strip()
@@ -593,14 +785,22 @@ class AdminVendasFallbackPage(QFrame):
         return {"base_url": base_url, "headers": headers}
 
     def carregar_dados(self):
-        self._carregar_parceiros()
-        self.carregar_vendas()
+        escopo = _CarregandoEscopo(_janela_admin_de(self), "Carregando lojas")
+        with escopo:
+            self.lbl_resumo.setText("Carregando lojas...")
+            self._carregar_parceiros()
+            escopo.atualizar("Carregando vendas")
+            self.lbl_resumo.setText("Carregando vendas diárias...")
+            self.carregar_vendas(_gerenciar_escopo=False)
 
-    def _carregar_parceiros(self):
+    def _carregar_parceiros(self, _gerenciar_escopo: bool = False):
         cfg = self._ctx()
         url = urljoin(cfg["base_url"].rstrip("/") + "/", API_PARCEIROS_ENDPOINT.lstrip("/"))
         atual_id = self.combo_parceiro.currentData()
         parceiros = []
+        escopo = _CarregandoEscopo(_janela_admin_de(self), "Carregando lojas") if _gerenciar_escopo else None
+        if escopo:
+            escopo.__enter__()
         try:
             resp = requests.get(url, headers=cfg["headers"], timeout=5)
             if resp.status_code == 200:
@@ -614,6 +814,9 @@ class AdminVendasFallbackPage(QFrame):
                 parceiros = [p for p in brutos if isinstance(p, dict)]
         except Exception:
             parceiros = []
+        finally:
+            if escopo:
+                escopo.__exit__(None, None, None)
 
         self._parceiros = parceiros
         self.combo_parceiro.blockSignals(True)
@@ -629,7 +832,7 @@ class AdminVendasFallbackPage(QFrame):
                 self.combo_parceiro.setCurrentIndex(idx)
         self.combo_parceiro.blockSignals(False)
 
-    def carregar_vendas(self):
+    def carregar_vendas(self, _gerenciar_escopo: bool = True):
         _limpar_cache_vendas_legado()
         cfg = self._ctx()
         url = urljoin(cfg["base_url"].rstrip("/") + "/", API_VENDAS_ENDPOINT.lstrip("/"))
@@ -646,6 +849,10 @@ class AdminVendasFallbackPage(QFrame):
 
         erro = None
         registros = []
+        escopo = _CarregandoEscopo(_janela_admin_de(self), "Carregando vendas") if _gerenciar_escopo else None
+        if escopo:
+            self.lbl_resumo.setText("Carregando vendas diárias...")
+            escopo.__enter__()
         try:
             resp = requests.get(url, headers=cfg["headers"], params=params, timeout=5)
             if resp.status_code != 200:
@@ -661,6 +868,9 @@ class AdminVendasFallbackPage(QFrame):
                 registros = [_normalizar_registro_venda(x) for x in brutos if isinstance(x, dict)]
         except Exception as exc:
             erro = str(exc)
+        finally:
+            if escopo:
+                escopo.__exit__(None, None, None)
 
         self._registros = registros
         self.tabela.setRowCount(len(registros))
@@ -683,7 +893,7 @@ class AdminVendasFallbackPage(QFrame):
             QMessageBox.information(self, "Permissão restrita", "Apenas gerentes podem lançar vendas.")
             return
         if not self._parceiros:
-            self._carregar_parceiros()
+            self._carregar_parceiros(_gerenciar_escopo=True)
         parceiros_dlg = self._parceiros or [
             {"id": pid, "nome": f"Loja #{pid}"}
             for pid in sorted({r["parceiro_id"] for r in self._registros if r.get("parceiro_id") is not None})
@@ -699,11 +909,14 @@ class AdminVendasFallbackPage(QFrame):
         payload = dialog.obter_dados()
         cfg = self._ctx()
         url = urljoin(cfg["base_url"].rstrip("/") + "/", API_VENDAS_ENDPOINT.lstrip("/"))
-        try:
-            resp = requests.post(url, headers=cfg["headers"], json=payload, timeout=6)
-        except Exception as exc:
-            QMessageBox.warning(self, "Falha na API", f"Erro ao enviar venda: {exc}")
-            return
+        escopo = _CarregandoEscopo(_janela_admin_de(self), "Salvando venda")
+        with escopo:
+            self.lbl_resumo.setText("Salvando venda diária...")
+            try:
+                resp = requests.post(url, headers=cfg["headers"], json=payload, timeout=6)
+            except Exception as exc:
+                QMessageBox.warning(self, "Falha na API", f"Erro ao enviar venda: {exc}")
+                return
 
         if resp.status_code == 409:
             QMessageBox.warning(
@@ -778,7 +991,7 @@ class AdminModuloResumoPage(QFrame):
     def carregar(self):
         ctx = self._api_context_getter() if callable(self._api_context_getter) else {}
         ctx = ctx or {}
-        base_url = (ctx.get("base_url") or API_BASE_URL).strip()
+        base_url = _normalizar_base_url(ctx.get("base_url"))
         headers = {}
         if ctx.get("api_key"):
             headers["X-API-KEY"] = str(ctx["api_key"]).strip()
@@ -786,23 +999,25 @@ class AdminModuloResumoPage(QFrame):
             headers["Authorization"] = f"Bearer {str(ctx['token']).strip()}"
         url = urljoin(base_url.rstrip("/") + "/", self._endpoint.lstrip("/"))
 
-        try:
-            resp = requests.get(url, headers=headers, timeout=5)
-            if resp.status_code != 200:
-                self.lbl_status.setText(f"{self._endpoint} — HTTP {resp.status_code}")
+        with _CarregandoEscopo(_janela_admin_de(self), f"Carregando {self._titulo.lower()}"):
+            self.lbl_status.setText(f"{self._endpoint} — Carregando...")
+            try:
+                resp = requests.get(url, headers=headers, timeout=5)
+                if resp.status_code != 200:
+                    self.lbl_status.setText(f"{self._endpoint} — HTTP {resp.status_code}")
+                    self.tabela.setRowCount(0)
+                    return
+                payload = resp.json()
+                if isinstance(payload, dict):
+                    itens = payload.get("resultados") or payload.get("results") or []
+                elif isinstance(payload, list):
+                    itens = payload
+                else:
+                    itens = []
+            except Exception as exc:
+                self.lbl_status.setText(f"{self._endpoint} — Erro: {exc}")
                 self.tabela.setRowCount(0)
                 return
-            payload = resp.json()
-            if isinstance(payload, dict):
-                itens = payload.get("resultados") or payload.get("results") or []
-            elif isinstance(payload, list):
-                itens = payload
-            else:
-                itens = []
-        except Exception as exc:
-            self.lbl_status.setText(f"{self._endpoint} — Erro: {exc}")
-            self.tabela.setRowCount(0)
-            return
 
         if not itens:
             self.lbl_status.setText(f"{self._endpoint} — 0 registros")
@@ -832,6 +1047,8 @@ class AdminMainWindow(QMainWindow):
         token: str = "",
         api_key: str = "",
         base_url: str = "",
+        api_base_url: str = "",
+        api_url: str = "",
         perfil: str = "fabrica",
         papel: str = "",
         usuario_fabrica: dict | None = None,
@@ -843,7 +1060,21 @@ class AdminMainWindow(QMainWindow):
         self.username = username
         self.token = token
         self.api_key = api_key
-        self.base_url = (getattr(api_client, "base_url", "") or base_url or API_BASE_URL).strip()
+        self.api_client = api_client
+
+        url_origem = (
+            getattr(api_client, "base_url", "")
+            or base_url
+            or api_base_url
+            or api_url
+            or os.getenv("DUSONO_API_URL")
+            or os.getenv("DUSONO_API_BASE_URL")
+            or API_BASE_URL
+        )
+        self.base_url = _normalizar_base_url(url_origem)
+        os.environ["DUSONO_API_URL"] = self.base_url
+        os.environ["DUSONO_API_BASE_URL"] = self.base_url
+
         self.perfil = (perfil or getattr(api_client, "perfil", "") or "fabrica").strip().lower()
         papel_resolvido = (
             papel
@@ -860,6 +1091,7 @@ class AdminMainWindow(QMainWindow):
         self._navegando = False
         self._encerrando = False
         self._sair_definitivo = False
+        self._loading_depth = 0
 
         titulo_papel = "Gerente" if self._is_gerente else ("Conferente" if self._is_conferente else self.papel.capitalize())
         self.setWindowTitle(f"Du'sono - Administração ({titulo_papel})")
@@ -877,8 +1109,26 @@ class AdminMainWindow(QMainWindow):
         self._timer.timeout.connect(self._atualizar_rodape)
         self._timer.start()
 
+    def set_loading(self, active: bool, mensagem: str = "Carregando"):
+        if active:
+            self._loading_depth += 1
+            self.loading_footer.iniciar(mensagem)
+            self.menuBar().setEnabled(False)
+        else:
+            self._loading_depth = max(0, self._loading_depth - 1)
+            if self._loading_depth == 0:
+                self.loading_footer.parar()
+                self.menuBar().setEnabled(True)
+
     def _ctx(self) -> dict:
-        return {"base_url": self.base_url, "api_key": self.api_key, "token": self.token}
+        base_url = _normalizar_base_url(
+            getattr(self.api_client, "base_url", "")
+            or self.base_url
+            or os.getenv("DUSONO_API_URL")
+            or os.getenv("DUSONO_API_BASE_URL")
+        )
+        self.base_url = base_url
+        return {"base_url": base_url, "api_key": self.api_key, "token": self.token}
 
     def _apply_styles(self):
         self.setStyleSheet(f"""
@@ -1025,12 +1275,17 @@ class AdminMainWindow(QMainWindow):
         footer.setObjectName("footer")
         f_lay = QHBoxLayout(footer)
         f_lay.setContentsMargins(18, 8, 18, 8)
+        f_lay.setSpacing(12)
         self.lbl_saudacao = QLabel()
         self.lbl_saudacao.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 12px; font-weight: 600;")
+
+        self.loading_footer = ZZZZLoadingWidget("Carregando", footer)
+
         self.lbl_data = QLabel()
         self.lbl_data.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 12px;")
         f_lay.addWidget(self.lbl_saudacao)
         f_lay.addStretch()
+        f_lay.addWidget(self.loading_footer)
         f_lay.addWidget(self.lbl_data)
 
         layout.addWidget(header)
@@ -1056,10 +1311,11 @@ class AdminMainWindow(QMainWindow):
         try:
             if not ja_ativa:
                 self.stack.setCurrentWidget(page)
-            if hasattr(page, "carregar_dados"):
-                page.carregar_dados()
-            elif hasattr(page, "carregar"):
-                page.carregar()
+            with _CarregandoEscopo(self, f"Carregando {key}"):
+                if hasattr(page, "carregar_dados"):
+                    page.carregar_dados()
+                elif hasattr(page, "carregar"):
+                    page.carregar()
         finally:
             self._navegando = False
 
@@ -1069,11 +1325,12 @@ class AdminMainWindow(QMainWindow):
         page = self.stack.currentWidget()
         self._navegando = True
         try:
-            if hasattr(page, "carregar_dados"):
-                page.carregar_dados()
-            elif hasattr(page, "carregar"):
-                page.carregar()
-            self._atualizar_rodape()
+            with _CarregandoEscopo(self, "Atualizando"):
+                if hasattr(page, "carregar_dados"):
+                    page.carregar_dados()
+                elif hasattr(page, "carregar"):
+                    page.carregar()
+                self._atualizar_rodape()
         finally:
             self._navegando = False
 
@@ -1100,6 +1357,8 @@ class AdminMainWindow(QMainWindow):
         self.logout_requested.emit()
 
     def _parar_timers(self):
+        if hasattr(self, "loading_footer"):
+            self.loading_footer.parar()
         if hasattr(self, "_timer") and self._timer.isActive():
             self._timer.stop()
         banner = self._pages.get("home")

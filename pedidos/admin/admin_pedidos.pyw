@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 from urllib.parse import urljoin
 import requests
@@ -54,9 +55,10 @@ STATUS_EDITAVEIS = [
     "Em produção",
     "Faturado",
     "Em rota",
-    "Entregue",
     "Cancelado",
 ]
+
+STATUS_EXIGE_NFE = {"Faturado", "Em rota"}
 
 _STATUS_NORMALIZADO = {
     "CRIADO": "Criado",
@@ -71,6 +73,10 @@ _STATUS_NORMALIZADO = {
     "ENTREGUE": "Entregue",
     "CANCELADO": "Cancelado",
 }
+
+
+def _somente_digitos(valor: str) -> str:
+    return re.sub(r"\D", "", valor or "")
 
 
 def _norm_status(valor) -> str:
@@ -130,7 +136,7 @@ def _extrair_lista(payload) -> list[dict]:
 
 
 class PedidoDetalheDialog(QDialog):
-    """Modal de detalhes do pedido, itens (ItemPedido), status, observação e impressão PDF."""
+    """Modal de detalhes do pedido, itens (ItemPedido), status, NF-e, observação e impressão PDF."""
 
     def __init__(
         self,
@@ -149,7 +155,7 @@ class PedidoDetalheDialog(QDialog):
 
         num = self._pedido.get("numero") or self._pedido.get("id") or "—"
         self.setWindowTitle(f"Pedido #{num} — Detalhes e Itens")
-        self.resize(800, 580)
+        self.resize(800, 620)
         self._build_ui()
 
     def _ctx(self) -> dict:
@@ -246,10 +252,20 @@ class PedidoDetalheDialog(QDialog):
         status_atual = _norm_status(p.get("status"))
         for st in STATUS_EDITAVEIS:
             self.combo_status.addItem(st, st)
+        if status_atual not in STATUS_EDITAVEIS:
+            self.combo_status.addItem(status_atual, status_atual)
         idx = self.combo_status.findData(status_atual)
         if idx != -1:
             self.combo_status.setCurrentIndex(idx)
         self.combo_status.setEnabled(self._pode_editar)
+        self.combo_status.currentIndexChanged.connect(self._atualizar_visibilidade_nfe)
+
+        self.lbl_chave_nf = QLabel("Chave da NF-e:")
+        self.input_chave_nf = QLineEdit()
+        self.input_chave_nf.setMaxLength(44)
+        self.input_chave_nf.setPlaceholderText("Informe os 44 dígitos da chave de acesso da NF-e")
+        self.input_chave_nf.setText(_somente_digitos(str(p.get("chave_nf") or "")))
+        self.input_chave_nf.setReadOnly(not self._pode_editar)
 
         self.txt_obs = QTextEdit()
         self.txt_obs.setMaximumHeight(70)
@@ -257,8 +273,11 @@ class PedidoDetalheDialog(QDialog):
         self.txt_obs.setReadOnly(not self._pode_editar)
 
         ef.addRow("Status:", self.combo_status)
+        ef.addRow(self.lbl_chave_nf, self.input_chave_nf)
         ef.addRow("Observação:", self.txt_obs)
         layout.addWidget(edit_box)
+
+        self._atualizar_visibilidade_nfe()
 
         lbl_itens = QLabel("Itens do pedido")
         lbl_itens.setStyleSheet(f"color: {COLOR_PRIMARY}; font-weight: 700; font-size: 13px;")
@@ -335,16 +354,52 @@ class PedidoDetalheDialog(QDialog):
         btns.addWidget(btn_fechar)
         layout.addLayout(btns)
 
+    def _atualizar_visibilidade_nfe(self):
+        status_sel = _norm_status(self.combo_status.currentData())
+        chave_existente = _somente_digitos(self.input_chave_nf.text())
+        exige_nfe = status_sel in STATUS_EXIGE_NFE
+        mostrar = exige_nfe or bool(chave_existente)
+        self.lbl_chave_nf.setVisible(mostrar)
+        self.input_chave_nf.setVisible(mostrar)
+        if exige_nfe and self._pode_editar and not chave_existente:
+            self.input_chave_nf.setFocus()
+
     def _salvar(self):
         pid = self._pedido.get("id")
         if pid is None:
             QMessageBox.warning(self, "Sem ID", "Pedido sem identificador para atualização.")
             return
 
+        status_alvo = _norm_status(self.combo_status.currentData())
+        chave_nf = _somente_digitos(self.input_chave_nf.text())
+        self.input_chave_nf.setText(chave_nf)
+
+        if status_alvo in STATUS_EXIGE_NFE and len(chave_nf) != 44:
+            self._atualizar_visibilidade_nfe()
+            QMessageBox.warning(
+                self,
+                "Chave da NF-e obrigatória",
+                f"Informe a chave da NF-e com exatamente 44 dígitos para marcar o pedido como {status_alvo}.",
+            )
+            self.input_chave_nf.setFocus()
+            return
+
+        if chave_nf and len(chave_nf) != 44:
+            QMessageBox.warning(
+                self,
+                "Chave da NF-e inválida",
+                "A chave da NF-e deve conter exatamente 44 dígitos.",
+            )
+            self.input_chave_nf.setFocus()
+            return
+
         payload = {
-            "status": _norm_status(self.combo_status.currentData()),
+            "status": status_alvo,
             "obs": self.txt_obs.toPlainText().strip(),
         }
+        if chave_nf or status_alvo in STATUS_EXIGE_NFE:
+            payload["chave_nf"] = chave_nf
+
         cfg = self._ctx()
         url_item = f"{cfg['url'].rstrip('/')}/{pid}/"
         try:
@@ -355,8 +410,10 @@ class PedidoDetalheDialog(QDialog):
 
         if resp.status_code in (200, 204):
             self.alterado = True
-            self._pedido["status"] = payload["status"]
+            self._pedido["status"] = status_alvo
             self._pedido["obs"] = payload["obs"]
+            if "chave_nf" in payload:
+                self._pedido["chave_nf"] = chave_nf
             QMessageBox.information(self, "Sucesso", "Pedido atualizado com sucesso.")
             self.accept()
             return
@@ -418,6 +475,7 @@ class PedidoDetalheDialog(QDialog):
             loja = str(p.get("loja_nome") or "—")
             cnpj = str(p.get("parceiro_cnpj") or "—")
             status = _norm_status(self.combo_status.currentData() or p.get("status"))
+            chave_nf = _somente_digitos(self.input_chave_nf.text() or str(p.get("chave_nf") or ""))
             dia_criacao = _fmt_data_br(p.get("dia_criacao"))
             criado_em = _fmt_dt_br(p.get("criado_em"))
             atualizado_em = _fmt_dt_br(p.get("atualizado_em"))
@@ -460,7 +518,7 @@ class PedidoDetalheDialog(QDialog):
             painter.drawText(QRectF(w - 280, 64, 262, 18), Qt.AlignRight, f"Emitido em {emitido_em}")
 
             y = 108
-            info_rect = QRectF(0, y, w, 96)
+            info_rect = QRectF(0, y, w, 114 if chave_nf else 96)
             painter.setBrush(soft_bg)
             painter.setPen(QPen(border, 1))
             painter.drawRoundedRect(info_rect, 8, 8)
@@ -474,10 +532,14 @@ class PedidoDetalheDialog(QDialog):
             painter.setPen(muted)
             painter.setFont(QFont("Segoe UI", 9.5))
             painter.drawText(QRectF(16, y + 58, 380, 22), Qt.AlignLeft, f"CNPJ: {cnpj}")
+            if chave_nf:
+                painter.setPen(navy)
+                painter.setFont(QFont("Segoe UI", 8.5, QFont.Bold))
+                painter.drawText(QRectF(16, y + 84, w - 260, 20), Qt.AlignLeft, f"NF-e: {chave_nf}")
 
             if status == "Cancelado":
                 badge_bg, badge_fg = QColor("#FEE2E2"), QColor("#B91C1C")
-            elif status in ("Faturado", "Entregue"):
+            elif status in ("Faturado", "Em rota", "Entregue"):
                 badge_bg, badge_fg = QColor("#DCFCE7"), QColor("#15803D")
             else:
                 badge_bg, badge_fg = QColor("#FEF3C7"), QColor("#B45309")
@@ -502,7 +564,7 @@ class PedidoDetalheDialog(QDialog):
                 QRectF(w - 260, y + 77, 244, 16), Qt.AlignRight, f"Atualizado em: {atualizado_em}"
             )
 
-            y = 224
+            y = 242 if chave_nf else 224
             painter.setPen(navy)
             painter.setFont(QFont("Segoe UI", 10, QFont.Bold))
             painter.drawText(QRectF(0, y, w, 20), Qt.AlignLeft, "ITENS DO PEDIDO")

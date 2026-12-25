@@ -27,14 +27,20 @@ class ApiKeyAuthentication(BaseAuthentication):
         if registro.expira_em and registro.expira_em <= timezone.now():
             raise AuthenticationFailed("API Key expirada.")
 
-        escopo_admin = getattr(ApiClientKey, "ESCOPO_ADMIN", "ADMIN")
-        is_admin_key = bool(
+        escopo_atual = str(getattr(registro, "escopo", "") or "").strip().upper()
+        escopo_admin = str(getattr(ApiClientKey, "ESCOPO_ADMIN", "ADMIN")).strip().upper()
+        escopo_conf = str(getattr(ApiClientKey, "ESCOPO_CONFERENTE", "CONFERENTE")).strip().upper()
+
+        is_internal_key = bool(
             getattr(registro, "is_admin", False)
-            or (getattr(registro, "escopo", None) == escopo_admin and registro.parceiro_id is None)
+            or (
+                escopo_atual in {escopo_admin, escopo_conf, "ADMIN", "CONFERENTE"}
+                and registro.parceiro_id is None
+            )
         )
 
         parceiro = registro.parceiro
-        if not is_admin_key:
+        if not is_internal_key:
             if parceiro is None or not parceiro.ativo:
                 raise AuthenticationFailed("Parceiro inativo.")
 
@@ -42,5 +48,5 @@ class ApiKeyAuthentication(BaseAuthentication):
 
         request.parceiro = parceiro
         request.api_client_key = registro
-        user = getattr(parceiro, "user", None)
+        user = getattr(parceiro, "user", None) if parceiro is not None else None
         return (user, registro)

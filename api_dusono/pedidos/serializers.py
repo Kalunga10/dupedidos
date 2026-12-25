@@ -21,6 +21,11 @@ MAPA_STATUS_PEDIDO = {
     "CANCELADO": Pedido.STATUS_CANCELADO,
 }
 
+STATUS_EXIGE_NFE = {
+    Pedido.STATUS_FATURADO,
+    getattr(Pedido, "STATUS_EM_ROTA", "Em rota"),
+}
+
 
 def _somente_digitos(valor: str) -> str:
     return re.sub(r"\D", "", valor or "")
@@ -204,9 +209,13 @@ class PedidoSerializer(serializers.ModelSerializer):
                 {"chave_nf": "A chave da NF-e deve conter exatamente 44 dígitos."}
             )
 
-        if novo_status == Pedido.STATUS_FATURADO and not chave:
+        if novo_status in STATUS_EXIGE_NFE and not chave:
             raise serializers.ValidationError(
-                {"chave_nf": "Informe a chave da NF-e (44 dígitos) para faturar o pedido."}
+                {
+                    "chave_nf": (
+                        f"Informe a chave da NF-e (44 dígitos) para marcar o pedido como {novo_status}."
+                    )
+                }
             )
 
         return attrs

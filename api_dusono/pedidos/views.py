@@ -3,6 +3,7 @@ import re
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import status, viewsets
+from rest_framework.authentication import SessionAuthentication, TokenAuthentication
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import BasePermission
@@ -14,6 +15,17 @@ from .models import Pedido
 from .serializers import PedidoSerializer
 
 logger = logging.getLogger(__name__)
+
+
+def _auth_classes_padrao() -> list:
+    classes = [ApiKeyAuthentication, TokenAuthentication, SessionAuthentication]
+    try:
+        from rest_framework_simplejwt.authentication import JWTAuthentication
+
+        classes.append(JWTAuthentication)
+    except ImportError:
+        pass
+    return classes
 
 
 def _somente_digitos(valor: str) -> str:
@@ -37,26 +49,43 @@ class ParceiroOuUsuarioAutenticado(BasePermission):
 
 class PedidoViewSet(viewsets.ModelViewSet):
     serializer_class = PedidoSerializer
-    authentication_classes = [ApiKeyAuthentication]
+    authentication_classes = _auth_classes_padrao()
     permission_classes = [ParceiroOuUsuarioAutenticado]
 
     def _usuario_interno(self) -> bool:
         client_key = getattr(self.request, "api_client_key", None)
-        if client_key is not None and (
-            getattr(client_key, "is_admin", False)
-            or (
-                getattr(client_key, "escopo", None) == ApiClientKey.ESCOPO_ADMIN
+        if client_key is not None and getattr(client_key, "ativo", False):
+            escopo = str(getattr(client_key, "escopo", "") or "").strip().lower()
+            escopo_admin = str(getattr(ApiClientKey, "ESCOPO_ADMIN", "admin")).strip().lower()
+            escopo_conf = str(getattr(ApiClientKey, "ESCOPO_CONFERENTE", "conferente")).strip().lower()
+            if (
+                getattr(client_key, "is_admin", False)
+                or escopo in (escopo_admin, escopo_conf, "admin", "conferente")
                 and getattr(client_key, "parceiro_id", None) is None
-            )
-        ):
-            return True
+            ):
+                return True
 
         user = getattr(self.request, "user", None)
-        return bool(
-            user is not None
-            and getattr(user, "is_authenticated", False)
-            and (getattr(user, "is_staff", False) or getattr(user, "is_superuser", False))
-        )
+        if user is not None and getattr(user, "is_authenticated", False):
+            if getattr(user, "is_staff", False) or getattr(user, "is_superuser", False):
+                return True
+            perfil = getattr(user, "perfil", None) or getattr(user, "usuario_fabrica", None)
+            cargo = str(
+                getattr(perfil, "cargo", "")
+                or getattr(perfil, "perfil", "")
+                or getattr(perfil, "papel", "")
+                or getattr(user, "cargo", "")
+                or ""
+            ).strip().lower()
+            if cargo in ("admin", "administrador", "gerente", "conferente"):
+                return True
+            groups = getattr(user, "groups", None)
+            if groups is not None and groups.filter(
+                name__iregex=r"^(admin|administrador|gerente|conferente)$"
+            ).exists():
+                return True
+
+        return False
 
     def _cnpj_parceiro_autenticado(self) -> str:
         request = self.request
@@ -82,12 +111,7 @@ class PedidoViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         qs = Pedido.objects.prefetch_related("itens").all()
 
-        cnpj = self._cnpj_parceiro_autenticado()
-        if cnpj:
-            qs = qs.filter(parceiro_cnpj=cnpj)
-        elif not self._usuario_interno():
-            raise PermissionDenied("Parceiro sem CNPJ válido associado à sessão.")
-        else:
+        if self._usuario_interno():
             cnpj_filtro = _somente_digitos(self.request.query_params.get("parceiro_cnpj") or "")
             parceiro_id_filtro = (self.request.query_params.get("parceiro_id") or "").strip()
             if len(cnpj_filtro) == 14:
@@ -99,6 +123,11 @@ class PedidoViewSet(viewsets.ModelViewSet):
                     qs = qs.filter(parceiro_cnpj=cnpj_parc)
                 else:
                     return qs.none()
+        else:
+            cnpj = self._cnpj_parceiro_autenticado()
+            if not cnpj:
+                raise PermissionDenied("Parceiro sem CNPJ válido associado à sessão.")
+            qs = qs.filter(parceiro_cnpj=cnpj)
 
         status_param = (self.request.query_params.get("status") or "").strip()
         if status_param:
@@ -114,19 +143,19 @@ class PedidoViewSet(viewsets.ModelViewSet):
         cnpj_auth = self._cnpj_parceiro_autenticado()
         extra_kwargs = {}
 
-        if cnpj_auth:
-            extra_kwargs["parceiro_cnpj"] = cnpj_auth
-            parceiro = getattr(self.request, "parceiro", None)
-            if parceiro is not None and _pedido_tem_campo("parceiro"):
-                extra_kwargs["parceiro"] = parceiro
-        elif not self._usuario_interno():
-            raise PermissionDenied("Parceiro sem CNPJ válido associado à sessão.")
-        else:
+        if self._usuario_interno() and not cnpj_auth:
             cnpj_informado = _somente_digitos(
                 str(self.request.data.get("parceiro_cnpj") or "")
             )
             if len(cnpj_informado) != 14:
                 raise ValidationError({"parceiro_cnpj": "Informe um CNPJ válido com 14 dígitos."})
+        elif cnpj_auth:
+            extra_kwargs["parceiro_cnpj"] = cnpj_auth
+            parceiro = getattr(self.request, "parceiro", None)
+            if parceiro is not None and _pedido_tem_campo("parceiro"):
+                extra_kwargs["parceiro"] = parceiro
+        else:
+            raise PermissionDenied("Parceiro sem CNPJ válido associado à sessão.")
 
         serializer.save(**extra_kwargs)
 

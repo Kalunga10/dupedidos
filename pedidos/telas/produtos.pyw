@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import math
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, urljoin
 from urllib.request import Request, urlopen
 
-from PySide6.QtCore import Qt, Signal, QStringListModel
-from PySide6.QtGui import QCursor, QPixmap
+from PySide6.QtCore import QMarginsF, Qt, Signal, QStringListModel
+from PySide6.QtGui import QCursor, QPageLayout, QPageSize, QPixmap, QTextDocument
+from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QComboBox,
     QPushButton, QFrame, QScrollArea, QCompleter, QGridLayout, QDialog,
-    QDialogButtonBox, QSizePolicy, QMessageBox
+    QDialogButtonBox, QSizePolicy, QMessageBox, QFileDialog
 )
 
 # --- PALETA ALINHADA AO principal.pyw / novo_pedido.pyw ---
@@ -59,6 +62,168 @@ def _normalizar_termo_busca_api(termo: str) -> str:
             return codigo
         return nome.strip()
     return texto
+
+
+def _normalizar_categoria(valor: str | None) -> str:
+    limpo = str(valor or "").strip().upper()
+    if limpo == "BROZE":
+        return "BRONZE"
+    if limpo in ("OURO", "PRATA", "BRONZE"):
+        return limpo
+    return "PRATA"
+
+
+def _normalizar_tipo_nome(valor: str | None) -> str:
+    return " ".join(str(valor or "").strip().split())
+
+
+def _cor_linha_pdf(categoria: str) -> str:
+    cat = _normalizar_categoria(categoria)
+    if cat == "OURO":
+        return "#FFFF00"
+    if cat == "PRATA":
+        return "#CBD5E1"
+    if cat == "BRONZE":
+        return "#D9A066"
+    return "#FFFFFF"
+
+
+def _resolver_logo_path() -> Path | None:
+    base_dir = Path(__file__).resolve().parent
+    candidatos = (
+        "../img/logo_dusono.png",
+        "../img/logo_dusono.jpg",
+        "../img/logo_dusono.jpeg",
+        "img/logo_dusono.png",
+        "img/logo_dusono.jpg",
+    )
+    for rel in candidatos:
+        for root in (base_dir, base_dir.parent, Path.cwd()):
+            cand = (root / rel).resolve()
+            if cand.exists():
+                return cand
+    return None
+
+
+def _fmt_num_brl(valor: float) -> str:
+    return f"{valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def _gerar_html_relatorio_produtos(produtos: list[dict], filtro_resumo: str = "") -> str:
+    logo_path = _resolver_logo_path()
+    if logo_path is not None:
+        logo_html = f'<img src="{logo_path.as_uri()}" height="54" />'
+    else:
+        logo_html = (
+            f'<div style="font-size:24px;font-weight:900;color:{COLOR_PRIMARY};">'
+            "Du'sono<br/><span style=\"font-size:9px;font-weight:600;color:#475569;\">"
+            "COLCHÕES E ESTOFADOS</span></div>"
+        )
+
+    data_emissao = datetime.now().strftime("%d/%m/%Y %H:%M")
+
+    ordem_cat = {"OURO": 0, "PRATA": 1, "BRONZE": 2}
+    ordenados = sorted(
+        produtos,
+        key=lambda p: (
+            _normalizar_tipo_nome(p.get("tipo") or p.get("tipo_nome")).upper(),
+            ordem_cat.get(_normalizar_categoria(p.get("categoria")), 9),
+            str(p.get("descricao") or p.get("nome") or "").upper(),
+            str(p.get("codigo") or "").upper(),
+        ),
+    )
+
+    grupos: list[tuple[str, list[dict]]] = []
+    mapa_grupos: dict[str, list[dict]] = {}
+    for p in ordenados:
+        tipo_rotulo = _normalizar_tipo_nome(p.get("tipo") or p.get("tipo_nome")) or "SEM TIPO"
+        chave = tipo_rotulo.upper()
+        if chave not in mapa_grupos:
+            mapa_grupos[chave] = []
+            grupos.append((tipo_rotulo.upper(), mapa_grupos[chave]))
+        mapa_grupos[chave].append(p)
+
+    grupos_html = []
+    for tipo_titulo, itens in grupos:
+        linhas_tipo = []
+        for p in itens:
+            codigo = html.escape(str(p.get("codigo") or ""))
+            linha = _normalizar_categoria(p.get("categoria"))
+            cor_linha = _cor_linha_pdf(linha)
+            nome = html.escape(str(p.get("descricao") or p.get("nome") or ""))
+            medida = html.escape(str(p.get("medida") or p.get("detalhes") or "—"))
+
+            consignado = _parse_preco(p)
+            varejo = round(consignado * 1.5, 2)
+
+            linhas_tipo.append(
+                f"""
+                <tr>
+                    <td width="11%" style="border:1px solid #000000; padding:3.5px 5px; text-align:center; font-size:9px;">{codigo}</td>
+                    <td width="10%" style="border:1px solid #000000; padding:3.5px 5px; text-align:center; font-size:9px; font-weight:700; background-color:{cor_linha};">{linha}</td>
+                    <td width="34%" style="border:1px solid #000000; padding:3.5px 6px; text-align:left; font-size:9px;">{nome}</td>
+                    <td width="21%" style="border:1px solid #000000; padding:3.5px 5px; text-align:center; font-size:8.5px;">{medida}</td>
+                    <td width="12%" style="border:1px solid #000000; padding:3.5px 6px; text-align:right; font-size:9px;">{_fmt_num_brl(consignado)}</td>
+                    <td width="12%" style="border:1px solid #000000; padding:3.5px 6px; text-align:right; font-size:9px; font-weight:700;">{_fmt_num_brl(varejo)}</td>
+                </tr>
+                """
+            )
+
+        grupos_html.append(
+            f"""
+            <table width="100%" cellspacing="0" cellpadding="2" style="border-collapse:collapse; border:1.5px solid #000000; margin-bottom:10px;">
+                <thead>
+                    <tr>
+                        <td colspan="6" style="border:1px solid #000000; background-color:#E2E8F0; color:#B91C1C; font-weight:800; font-size:9.5px; padding:4px 6px; text-transform:uppercase;">
+                            {html.escape(tipo_titulo)}
+                        </td>
+                    </tr>
+                    <tr style="background-color:#F1F5F9; font-weight:800; font-size:9px;">
+                        <th width="11%" style="border:1px solid #000000; padding:4px; text-align:center;">CODIGO</th>
+                        <th width="10%" style="border:1px solid #000000; padding:4px; text-align:center;">LINHA</th>
+                        <th width="34%" style="border:1px solid #000000; padding:4px 6px; text-align:center;">DESCRICAO</th>
+                        <th width="21%" style="border:1px solid #000000; padding:4px; text-align:center;">MEDIDA</th>
+                        <th width="12%" style="border:1px solid #000000; padding:4px 5px; text-align:center;">CONSIGNADO</th>
+                        <th width="12%" style="border:1px solid #000000; padding:4px 5px; text-align:center; background-color:#FFFF00;">VAREJO</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {"".join(linhas_tipo)}
+                </tbody>
+            </table>
+            """
+        )
+
+    sub_filtro = f" | Filtro: {html.escape(filtro_resumo)}" if filtro_resumo else ""
+
+    return f"""
+    <html>
+    <head>
+        <meta charset="utf-8" />
+    </head>
+    <body style="font-family: Arial, Helvetica, sans-serif; color:#000000; margin:0; padding:0;">
+        <table width="100%" cellspacing="0" cellpadding="5" style="border-collapse:collapse; border:1.5px solid #000000; margin-bottom:8px;">
+            <tr>
+                <td width="30%" valign="middle" style="padding:8px 10px; border-right:1px solid #000000;">
+                    {logo_html}
+                </td>
+                <td width="70%" valign="middle" style="padding:8px 10px; font-size:10px;">
+                    <div style="color:#B91C1C; font-weight:800; font-size:11px; margin-bottom:4px;">
+                        TABELA GERAL DE PRODUTOS — DU'SONO
+                    </div>
+                    <div style="font-weight:700; color:#000000; font-size:9.5px;">
+                        TRABALHAR NA CONDIÇÃO À VISTA / PARCELAMENTO EM ATÉ 5X
+                    </div>
+                    <div style="color:#475569; font-size:8.5px; margin-top:4px;">
+                        Emitido em: {data_emissao} | Total: {len(ordenados)} produto(s){sub_filtro}
+                    </div>
+                </td>
+            </tr>
+        </table>
+        {"".join(grupos_html)}
+    </body>
+    </html>
+    """
 
 
 class ApiProdutosClient:
@@ -192,7 +357,12 @@ class DetalheProdutoDialog(QDialog):
             lbl_img.setStyleSheet(f"color: {COLOR_PRIMARY}; font-size: 15px; font-weight: 800;")
         layout.addWidget(lbl_img)
 
-        lbl_cat = QLabel(f"{produto.get('categoria', 'Geral').upper()}  •  {produto.get('estoque_texto', 'Sob consulta')}")
+        tipo_txt = _normalizar_tipo_nome(produto.get("tipo") or produto.get("tipo_nome"))
+        meta_parts = [produto.get("categoria", "Geral").upper()]
+        if tipo_txt:
+            meta_parts.append(tipo_txt)
+        meta_parts.append(produto.get("estoque_texto", "Sob consulta"))
+        lbl_cat = QLabel("  •  ".join(meta_parts))
         lbl_cat.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 11px; font-weight: 700;")
 
         lbl_titulo = QLabel(produto["descricao"])
@@ -412,10 +582,14 @@ class ProdutosPage(QFrame):
         if not imagem_url and imagem_local.startswith(("http://", "https://")):
             imagem_url = imagem_local
 
+        tipo_nome = _normalizar_tipo_nome(item.get("tipo") or item.get("tipo_nome"))
+
         return {
             "id": item.get("id"),
             "codigo": str(item.get("codigo") or item.get("sku") or "").strip().upper(),
             "descricao": str(item.get("nome") or item.get("descricao") or "Produto sem descrição").strip(),
+            "tipo": tipo_nome,
+            "tipo_nome": tipo_nome,
             "categoria": str(item.get("categoria") or "Geral").strip(),
             "preco": _parse_preco(item),
             "estoque_qtd": estoque_qtd,
@@ -535,6 +709,12 @@ class ProdutosPage(QFrame):
         ])
         self.cmb_ordem.currentTextChanged.connect(self._aplicar_filtros)
 
+        btn_imprimir_pdf = QPushButton("Imprimir (Gerar PDF)")
+        btn_imprimir_pdf.setObjectName("btnSecondary")
+        btn_imprimir_pdf.setToolTip("Gerar PDF da tabela de produtos separado por tipo")
+        btn_imprimir_pdf.setCursor(QCursor(Qt.PointingHandCursor))
+        btn_imprimir_pdf.clicked.connect(self._exportar_pdf)
+
         btn_atualizar = QPushButton("Atualizar")
         btn_atualizar.setObjectName("btnSecondary")
         btn_atualizar.setToolTip("Sincronizar catálogo com o banco via API")
@@ -549,6 +729,7 @@ class ProdutosPage(QFrame):
         bar_layout.addWidget(self.txt_busca, 1)
         bar_layout.addWidget(self.cmb_categoria)
         bar_layout.addWidget(self.cmb_ordem)
+        bar_layout.addWidget(btn_imprimir_pdf)
         bar_layout.addWidget(btn_atualizar)
         bar_layout.addWidget(btn_limpar)
         root.addWidget(search_card)
@@ -595,6 +776,57 @@ class ProdutosPage(QFrame):
         pag_row.addWidget(self.btn_pagina_proxima)
         pag_row.addStretch()
         root.addLayout(pag_row)
+
+    def _exportar_pdf(self):
+        lista = self._filtrados if self._filtrados else self._catalogo
+        if not lista:
+            QMessageBox.information(self, "Sem produtos", "Não há produtos carregados para gerar o PDF.")
+            return
+
+        nome_padrao = f"tabela_geral_produtos_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf"
+        caminho, _ = QFileDialog.getSaveFileName(
+            self,
+            "Salvar Relatório Geral de Produtos (PDF)",
+            nome_padrao,
+            "Arquivos PDF (*.pdf)",
+        )
+        if not caminho:
+            return
+        if not caminho.lower().endswith(".pdf"):
+            caminho += ".pdf"
+
+        partes_filtro = []
+        cat_sel = self.cmb_categoria.currentText()
+        if cat_sel and cat_sel != "Todas":
+            partes_filtro.append(f"Linha {cat_sel}")
+        termo = self.txt_busca.text().strip()
+        if termo:
+            partes_filtro.append(f'Busca "{termo}"')
+
+        html_doc = _gerar_html_relatorio_produtos(lista, " • ".join(partes_filtro))
+
+        try:
+            printer = QPrinter(QPrinter.ScreenResolution)
+            printer.setOutputFormat(QPrinter.PdfFormat)
+            printer.setOutputFileName(caminho)
+            printer.setPageOrientation(QPageLayout.Portrait)
+            printer.setPageSize(QPageSize(QPageSize.A4))
+            printer.setPageMargins(QMarginsF(8, 8, 8, 8), QPageLayout.Millimeter)
+
+            doc = QTextDocument()
+            page_rect = printer.pageRect(QPrinter.Point)
+            doc.setPageSize(page_rect.size())
+            doc.setHtml(html_doc)
+            doc.print_(printer)
+        except Exception as exc:
+            QMessageBox.warning(self, "Erro ao gerar PDF", f"Não foi possível exportar o PDF: {exc}")
+            return
+
+        QMessageBox.information(
+            self,
+            "PDF gerado",
+            f"Relatório geral de produtos salvo com sucesso em:\n{caminho}",
+        )
 
     def _total_paginas(self) -> int:
         if not self._filtrados:
@@ -660,7 +892,7 @@ class ProdutosPage(QFrame):
             if cat != "Todas" and p.get("categoria", "Geral") != cat:
                 continue
             if tokens:
-                alvo = f"{p.get('codigo', '')} {p.get('descricao', '')} {p.get('categoria', '')}".lower()
+                alvo = f"{p.get('codigo', '')} {p.get('descricao', '')} {p.get('tipo', '')} {p.get('categoria', '')}".lower()
                 if not all(tok in alvo for tok in tokens):
                     continue
             itens.append(p)

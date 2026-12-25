@@ -105,6 +105,16 @@ AdminPedidosPageExterno = _carregar_pagina_externa(
     "AdminPedidosPage",
     ["admin_pedidos.pyw", "admin_pedidos.py"],
 )
+AdminProdutosPageExterno = _carregar_pagina_externa(
+    "admin_produtos",
+    "AdminProdutosPage",
+    ["admin_produtos.pyw", "admin_produtos.py"],
+)
+AdminEstoquesPageExterno = _carregar_pagina_externa(
+    "admin_estoques",
+    "AdminEstoquesPage",
+    ["admin_estoques.pyw", "admin_estoques.py"],
+)
 
 
 def _to_float(valor, padrao: float = 0.0) -> float:
@@ -986,8 +996,23 @@ class AdminMainWindow(QMainWindow):
         else:
             self._pages["pedidos"] = AdminModuloResumoPage("Pedidos", API_PEDIDOS_ENDPOINT, self._ctx)
 
-        self._pages["produtos"] = AdminModuloResumoPage("Produtos", API_PRODUTOS_ENDPOINT, self._ctx)
-        self._pages["estoques"] = AdminModuloResumoPage("Estoques", API_ESTOQUES_ENDPOINT, self._ctx)
+        if AdminProdutosPageExterno is not None:
+            self._pages["produtos"] = AdminProdutosPageExterno(
+                self._ctx,
+                API_PRODUTOS_ENDPOINT,
+                pode_editar=self._is_gerente,
+            )
+        else:
+            self._pages["produtos"] = AdminModuloResumoPage("Produtos", API_PRODUTOS_ENDPOINT, self._ctx)
+
+        if AdminEstoquesPageExterno is not None:
+            self._pages["estoques"] = AdminEstoquesPageExterno(
+                self._ctx,
+                API_ESTOQUES_ENDPOINT,
+                pode_editar=self._is_gerente,
+            )
+        else:
+            self._pages["estoques"] = AdminModuloResumoPage("Estoques", API_ESTOQUES_ENDPOINT, self._ctx)
 
         for key, page in self._pages.items():
             if key != "home":
@@ -1051,6 +1076,16 @@ class AdminMainWindow(QMainWindow):
         self.lbl_saudacao.setText(f"{saudacao_por_hora(agora.time().hour())}, {self.username}.")
         self.lbl_data.setText(formatar_data_pt(agora))
 
+    def _confirmar_saida(self) -> bool:
+        resposta = QMessageBox.question(
+            self,
+            "Confirmar saída",
+            "Deseja sair?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        return resposta == QMessageBox.Yes
+
     def _trocar_usuario(self):
         if self._encerrando:
             return
@@ -1075,6 +1110,8 @@ class AdminMainWindow(QMainWindow):
     def _sair_aplicacao(self):
         if self._sair_definitivo:
             return
+        if not self._confirmar_saida():
+            return
         self._sair_definitivo = True
         self._encerrando = True
         self._parar_timers()
@@ -1087,14 +1124,19 @@ class AdminMainWindow(QMainWindow):
         sys.exit(0)
 
     def closeEvent(self, event):
-        self._parar_timers()
-        if not self._encerrando:
+        if not self._encerrando and not self._sair_definitivo:
+            if not self._confirmar_saida():
+                event.ignore()
+                return
             self._sair_definitivo = True
             self._encerrando = True
+            self._parar_timers()
             app = QApplication.instance()
             if app is not None:
                 self._fechar_outras_janelas(app)
                 QTimer.singleShot(0, app.quit)
+        else:
+            self._parar_timers()
         super().closeEvent(event)
 
 

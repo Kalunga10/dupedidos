@@ -220,7 +220,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 SESSION_EXPIRE_AT_BROWSER_CLOSE = True
 
 # Tempo máximo de inatividade em segundos (1800 = 30 min)
-SESSION_COOKIE_AGE = 300
+SESSION_COOKIE_AGE = 1800
 SESSION_SAVE_EVERY_REQUEST = True
 
 # Segurança dos cookies (HTTPS automático no Render)

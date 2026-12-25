@@ -3,6 +3,7 @@ certifi==2026.2.25
 charset-normalizer==3.4.5
 dj-database-url
 Django==6.0.2
+djangorestframework
 gunicorn==26.0.0
 idna==3.11
 pillow==12.3.0

@@ -1,6 +1,5 @@
 from decimal import Decimal, InvalidOperation
 import re
-from django.apps import apps
 from django.db import transaction
 from django.db.models.functions import Trim, Upper
 from django.utils import timezone
@@ -12,6 +11,7 @@ from rest_framework.views import APIView
 
 from contas.models import ApiClientKey
 from pedidos.authentication import ApiKeyAuthentication
+from produtos.models import Produto
 from .models import AcertoEstoque, ItemAcertoEstoque, proximo_periodo
 from .services import obter_ou_criar_acerto, periodo_atual
 
@@ -40,64 +40,25 @@ def _to_decimal_seguro(valor) -> Decimal | None:
 
 
 def _buscar_precos_produtos(codigos: list[str]) -> dict[str, Decimal]:
-    """Busca preços atualizados na tabela de produtos por código/SKU/referência (normalizado)."""
+    """Busca preco_unitario atual dos produtos ativos no banco pelo código (case-insensitive)."""
     codigos_limpos = sorted({(c or "").strip().upper() for c in codigos if (c or "").strip()})
     if not codigos_limpos:
         return {}
 
-    Produto = None
-    for app_label, model_name in (
-        ("produtos", "Produto"),
-        ("estoque", "Produto"),
-        ("pedidos", "Produto"),
-        ("catalogo", "Produto"),
-    ):
-        try:
-            Produto = apps.get_model(app_label, model_name)
-            if Produto is not None:
-                break
-        except LookupError:
-            continue
-
-    if Produto is None:
-        return {}
-
-    campos_preco = ("preco", "preco_venda", "preco_unitario", "valor", "valor_unitario")
-    nome_campo_preco = next(
-        (f.name for f in Produto._meta.fields if f.name in campos_preco),
-        None,
+    qs = (
+        Produto.objects.annotate(_cod_norm=Upper(Trim("codigo")))
+        .filter(_cod_norm__in=codigos_limpos)
+        .order_by("-ativo")
+        .values_list("_cod_norm", "preco_unitario")
     )
-    if not nome_campo_preco:
-        return {}
-
-    # Prioridade: 'codigo' sobrescreve 'sku'/'referencia' apenas se o último campo tiver match válido
-    campos_codigo = [
-        f.name for f in Produto._meta.fields if f.name in ("referencia", "sku", "codigo")
-    ]
-    if not campos_codigo:
-        return {}
-
-    campos_model = {f.name for f in Produto._meta.fields}
-    tem_ativo = "ativo" in campos_model
 
     precos: dict[str, Decimal] = {}
-    codigos_set = set(codigos_limpos)
-
-    for campo_cod in campos_codigo:
-        qs = (
-            Produto.objects.annotate(_cod_norm=Upper(Trim(campo_cod)))
-            .filter(_cod_norm__in=codigos_limpos)
-        )
-        if tem_ativo:
-            qs = qs.order_by("-ativo")
-
-        for prod in qs:
-            cod = str(getattr(prod, campo_cod, "") or "").strip().upper()
-            if not cod or cod not in codigos_set:
-                continue
-            preco = _to_decimal_seguro(getattr(prod, nome_campo_preco, None))
-            if preco is not None:
-                precos[cod] = preco
+    for cod_norm, preco_raw in qs:
+        if not cod_norm or cod_norm in precos:
+            continue
+        preco = _to_decimal_seguro(preco_raw)
+        if preco is not None:
+            precos[cod_norm] = preco
 
     return precos
 

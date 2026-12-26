@@ -846,7 +846,7 @@ class LoginWindow(QWidget):
         profile_layout.setContentsMargins(14, 8, 14, 8)
         profile_layout.setSpacing(24)
 
-        self.radio_logista = QRadioButton("Logista")
+        self.radio_logista = QRadioButton("Lojista")
         self.radio_logista.setObjectName("radioProfile")
         self.radio_logista.setCursor(QCursor(Qt.PointingHandCursor))
 

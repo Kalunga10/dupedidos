@@ -1,5 +1,6 @@
 import json
 from decimal import Decimal, InvalidOperation
+
 from django.db import IntegrityError
 from django.db.models import Q
 from django.db.models.deletion import ProtectedError
@@ -7,6 +8,7 @@ from django.http import JsonResponse
 from django.http.multipartparser import MultiPartParser, MultiPartParserError
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
+
 from contas.auth_client import validar_api_key
 from contas.models import ApiClientKey
 from .models import Produto, TipoProduto
@@ -194,6 +196,111 @@ def _extrair_dados_e_imagem(request):
         return None, None, JsonResponse({"message": "Corpo JSON deve ser um objeto."}, status=400)
 
     return body, None, None
+
+
+def _processar_produto_detalhe(request, produto: Produto):
+    if request.method == "GET":
+        return JsonResponse({"produto": _serializar_produto(produto, request)}, status=200)
+
+    if request.method in ("PUT", "PATCH"):
+        if not _is_admin_client(request.api_client, request):
+            return JsonResponse(
+                {"message": "Apenas credenciais administrativas podem alterar produtos."},
+                status=403,
+            )
+
+        body, imagem, erro = _extrair_dados_e_imagem(request)
+        if erro is not None:
+            return erro
+
+        campos = []
+        if "codigo" in body:
+            codigo = (body.get("codigo") or "").strip()
+            if not codigo:
+                return JsonResponse({"message": "Código não pode ficar vazio."}, status=400)
+            if len(codigo) > 40:
+                return JsonResponse({"message": "Código excede 40 caracteres."}, status=400)
+            produto.codigo = codigo
+            campos.append("codigo")
+
+        if "nome" in body:
+            nome = (body.get("nome") or "").strip()
+            if not nome:
+                return JsonResponse({"message": "Nome não pode ficar vazio."}, status=400)
+            if len(nome) > 160:
+                return JsonResponse({"message": "Nome excede 160 caracteres."}, status=400)
+            produto.nome = nome
+            campos.append("nome")
+
+        if any(k in body for k in ("tipo_id", "tipo", "tipo_nome")):
+            tipo_obj, erro_tipo = _resolver_tipo(body, obrigatorio_se_presente=True)
+            if erro_tipo is not None:
+                return erro_tipo
+            produto.tipo = tipo_obj
+            campos.append("tipo")
+
+        if "categoria" in body:
+            categoria = _parse_categoria(body.get("categoria"), padrao=None)
+            if categoria is None:
+                return JsonResponse(
+                    {"message": "Categoria inválida. Use OURO, PRATA ou BRONZE."},
+                    status=400,
+                )
+            produto.categoria = categoria
+            campos.append("categoria")
+
+        if "descricao" in body:
+            produto.descricao = (body.get("descricao") or "").strip()
+            campos.append("descricao")
+
+        if "preco_unitario" in body:
+            try:
+                preco = _parse_decimal(body.get("preco_unitario"))
+                if preco is None or preco < 0:
+                    return JsonResponse({"message": "Preço unitário inválido."}, status=400)
+                produto.preco_unitario = preco
+                campos.append("preco_unitario")
+            except (InvalidOperation, TypeError, ValueError):
+                return JsonResponse({"message": "Preço unitário inválido."}, status=400)
+
+        if "estoque" in body:
+            try:
+                estoque = int(body.get("estoque"))
+                if estoque < 0:
+                    return JsonResponse({"message": "Estoque não pode ser negativo."}, status=400)
+                produto.estoque = estoque
+                campos.append("estoque")
+            except (TypeError, ValueError):
+                return JsonResponse({"message": "Estoque inválido."}, status=400)
+
+        if "ativo" in body:
+            produto.ativo = _parse_bool(body.get("ativo"), padrao=produto.ativo)
+            campos.append("ativo")
+
+        if imagem is not None:
+            produto.imagem = imagem
+            campos.append("imagem")
+
+        produto.atualizado_por = _resolver_autor(request.api_client, body)
+        campos.append("atualizado_por")
+        if _tem_campo(Produto, "atualizado_em"):
+            produto.atualizado_em = timezone.now()
+            campos.append("atualizado_em")
+
+        try:
+            produto.save(update_fields=campos)
+        except IntegrityError:
+            return JsonResponse(
+                {"message": f"Já existe um produto com o código '{produto.codigo}'."},
+                status=409,
+            )
+
+        return JsonResponse(
+            {"message": "Produto atualizado com sucesso!", "produto": _serializar_produto(produto, request)},
+            status=200,
+        )
+
+    return JsonResponse({"message": "Método não permitido."}, status=405)
 
 
 @csrf_exempt
@@ -451,105 +558,22 @@ def produto_detail_view(request, produto_id: int):
     if produto is None:
         return JsonResponse({"message": "Produto não encontrado."}, status=404)
 
-    if request.method == "GET":
-        return JsonResponse({"produto": _serializar_produto(produto, request)}, status=200)
+    return _processar_produto_detalhe(request, produto)
 
-    if request.method in ("PUT", "PATCH"):
-        if not _is_admin_client(client, request):
-            return JsonResponse(
-                {"message": "Apenas credenciais administrativas podem alterar produtos."},
-                status=403,
-            )
 
-        body, imagem, erro = _extrair_dados_e_imagem(request)
-        if erro is not None:
-            return erro
+@csrf_exempt
+def produto_by_codigo_view(request, codigo: str):
+    header_key = (request.headers.get("X-API-KEY") or "").strip()
+    ok, msg, client = validar_api_key(header_key)
+    if not ok or client is None:
+        return JsonResponse({"message": msg}, status=401)
 
-        campos = []
-        if "codigo" in body:
-            codigo = (body.get("codigo") or "").strip()
-            if not codigo:
-                return JsonResponse({"message": "Código não pode ficar vazio."}, status=400)
-            if len(codigo) > 40:
-                return JsonResponse({"message": "Código excede 40 caracteres."}, status=400)
-            produto.codigo = codigo
-            campos.append("codigo")
+    request.api_client = client
+    request.parceiro = client.parceiro
 
-        if "nome" in body:
-            nome = (body.get("nome") or "").strip()
-            if not nome:
-                return JsonResponse({"message": "Nome não pode ficar vazio."}, status=400)
-            if len(nome) > 160:
-                return JsonResponse({"message": "Nome excede 160 caracteres."}, status=400)
-            produto.nome = nome
-            campos.append("nome")
+    codigo_limpo = (codigo or "").strip()
+    produto = Produto.objects.select_related("tipo").filter(codigo__iexact=codigo_limpo).first()
+    if produto is None:
+        return JsonResponse({"message": "Produto não encontrado."}, status=404)
 
-        if any(k in body for k in ("tipo_id", "tipo", "tipo_nome")):
-            tipo_obj, erro_tipo = _resolver_tipo(body, obrigatorio_se_presente=True)
-            if erro_tipo is not None:
-                return erro_tipo
-            produto.tipo = tipo_obj
-            campos.append("tipo")
-
-        if "categoria" in body:
-            categoria = _parse_categoria(body.get("categoria"), padrao=None)
-            if categoria is None:
-                return JsonResponse(
-                    {"message": "Categoria inválida. Use OURO, PRATA ou BRONZE."},
-                    status=400,
-                )
-            produto.categoria = categoria
-            campos.append("categoria")
-
-        if "descricao" in body:
-            produto.descricao = (body.get("descricao") or "").strip()
-            campos.append("descricao")
-
-        if "preco_unitario" in body:
-            try:
-                preco = _parse_decimal(body.get("preco_unitario"))
-                if preco is None or preco < 0:
-                    return JsonResponse({"message": "Preço unitário inválido."}, status=400)
-                produto.preco_unitario = preco
-                campos.append("preco_unitario")
-            except (InvalidOperation, TypeError, ValueError):
-                return JsonResponse({"message": "Preço unitário inválido."}, status=400)
-
-        if "estoque" in body:
-            try:
-                estoque = int(body.get("estoque"))
-                if estoque < 0:
-                    return JsonResponse({"message": "Estoque não pode ser negativo."}, status=400)
-                produto.estoque = estoque
-                campos.append("estoque")
-            except (TypeError, ValueError):
-                return JsonResponse({"message": "Estoque inválido."}, status=400)
-
-        if "ativo" in body:
-            produto.ativo = _parse_bool(body.get("ativo"), padrao=produto.ativo)
-            campos.append("ativo")
-
-        if imagem is not None:
-            produto.imagem = imagem
-            campos.append("imagem")
-
-        produto.atualizado_por = _resolver_autor(client, body)
-        campos.append("atualizado_por")
-        if _tem_campo(Produto, "atualizado_em"):
-            produto.atualizado_em = timezone.now()
-            campos.append("atualizado_em")
-
-        try:
-            produto.save(update_fields=campos)
-        except IntegrityError:
-            return JsonResponse(
-                {"message": f"Já existe um produto com o código '{produto.codigo}'."},
-                status=409,
-            )
-
-        return JsonResponse(
-            {"message": "Produto atualizado com sucesso!", "produto": _serializar_produto(produto, request)},
-            status=200,
-        )
-
-    return JsonResponse({"message": "Método não permitido."}, status=405)
+    return _processar_produto_detalhe(request, produto)

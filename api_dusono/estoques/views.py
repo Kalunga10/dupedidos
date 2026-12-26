@@ -2,6 +2,7 @@ from decimal import Decimal, InvalidOperation
 import re
 from django.apps import apps
 from django.db import transaction
+from django.db.models.functions import Trim, Upper
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import PermissionDenied
@@ -39,7 +40,7 @@ def _to_decimal_seguro(valor) -> Decimal | None:
 
 
 def _buscar_precos_produtos(codigos: list[str]) -> dict[str, Decimal]:
-    """Busca preços atualizados na tabela de produtos por código (case-insensitive)."""
+    """Busca preços atualizados na tabela de produtos por código/SKU/referência (normalizado)."""
     codigos_limpos = sorted({(c or "").strip().upper() for c in codigos if (c or "").strip()})
     if not codigos_limpos:
         return {}
@@ -69,20 +70,34 @@ def _buscar_precos_produtos(codigos: list[str]) -> dict[str, Decimal]:
     if not nome_campo_preco:
         return {}
 
-    nome_campo_codigo = next(
-        (f.name for f in Produto._meta.fields if f.name in ("codigo", "sku", "referencia")),
-        None,
-    )
-    if not nome_campo_codigo:
+    # Prioridade: 'codigo' sobrescreve 'sku'/'referencia' apenas se o último campo tiver match válido
+    campos_codigo = [
+        f.name for f in Produto._meta.fields if f.name in ("referencia", "sku", "codigo")
+    ]
+    if not campos_codigo:
         return {}
 
+    campos_model = {f.name for f in Produto._meta.fields}
+    tem_ativo = "ativo" in campos_model
+
     precos: dict[str, Decimal] = {}
-    qs = Produto.objects.filter(**{f"{nome_campo_codigo}__in": codigos_limpos})
-    for prod in qs:
-        cod = str(getattr(prod, nome_campo_codigo, "") or "").strip().upper()
-        preco = _to_decimal_seguro(getattr(prod, nome_campo_preco, None))
-        if cod and preco is not None:
-            precos[cod] = preco
+    codigos_set = set(codigos_limpos)
+
+    for campo_cod in campos_codigo:
+        qs = (
+            Produto.objects.annotate(_cod_norm=Upper(Trim(campo_cod)))
+            .filter(_cod_norm__in=codigos_limpos)
+        )
+        if tem_ativo:
+            qs = qs.order_by("-ativo")
+
+        for prod in qs:
+            cod = str(getattr(prod, campo_cod, "") or "").strip().upper()
+            if not cod or cod not in codigos_set:
+                continue
+            preco = _to_decimal_seguro(getattr(prod, nome_campo_preco, None))
+            if preco is not None:
+                precos[cod] = preco
 
     return precos
 
@@ -90,6 +105,7 @@ def _buscar_precos_produtos(codigos: list[str]) -> dict[str, Decimal]:
 def _aplicar_precos_e_recalcular(
     acerto: AcertoEstoque,
     itens_enviados: dict[str, int] | None = None,
+    recalcular_no_model: bool = True,
 ) -> tuple[Decimal, int, list[ItemAcertoEstoque]]:
     """Atualiza preços do catálogo nos itens do acerto, persiste totais e retorna (total, atualizados, itens)."""
     itens_enviados = itens_enviados or {}
@@ -150,7 +166,7 @@ def _aplicar_precos_e_recalcular(
         update_fields.append("atualizado_em")
     acerto.save(update_fields=update_fields)
 
-    if hasattr(acerto, "recalcular_totais"):
+    if recalcular_no_model and hasattr(acerto, "recalcular_totais"):
         acerto.recalcular_totais()
         acerto.refresh_from_db()
 
@@ -443,7 +459,11 @@ class AcertoFecharView(_BaseEstoqueAPIView):
             qtd = _to_int_seguro(i.get("qtd_contada", i.get("contado", 0)), padrao=0)
             itens_enviados[cod] = qtd
 
-        total, _, _ = _aplicar_precos_e_recalcular(acerto, itens_enviados=itens_enviados)
+        total, _, _ = _aplicar_precos_e_recalcular(
+            acerto,
+            itens_enviados=itens_enviados,
+            recalcular_no_model=False,
+        )
 
         acerto.status = AcertoEstoque.STATUS_FECHADO
         acerto.total_acerto = total.quantize(Decimal("0.01"))

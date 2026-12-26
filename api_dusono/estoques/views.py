@@ -1,5 +1,6 @@
 from decimal import Decimal, InvalidOperation
 import re
+from django.apps import apps
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import status
@@ -25,6 +26,66 @@ def _to_int_seguro(valor, padrao: int = 0) -> int:
         return max(0, int(valor))
     except (TypeError, ValueError):
         return padrao
+
+
+def _to_decimal_seguro(valor) -> Decimal | None:
+    if valor is None or valor == "":
+        return None
+    try:
+        dec = Decimal(str(valor).replace(",", "."))
+        return dec if dec >= 0 else None
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+
+
+def _buscar_precos_produtos(codigos: list[str]) -> dict[str, Decimal]:
+    """Busca preços atualizados na tabela de produtos por código (case-insensitive)."""
+    codigos_limpos = sorted({(c or "").strip().upper() for c in codigos if (c or "").strip()})
+    if not codigos_limpos:
+        return {}
+
+    # Ajuste o app_label/model se o model de produtos tiver outro nome no projeto
+    Produto = None
+    for app_label, model_name in (
+        ("produtos", "Produto"),
+        ("estoque", "Produto"),
+        ("pedidos", "Produto"),
+        ("catalogo", "Produto"),
+    ):
+        try:
+            Produto = apps.get_model(app_label, model_name)
+            if Produto is not None:
+                break
+        except LookupError:
+            continue
+
+    if Produto is None:
+        return {}
+
+    campos_preco = ("preco", "preco_venda", "preco_unitario", "valor", "valor_unitario")
+    nome_campo_preco = next(
+        (f.name for f in Produto._meta.fields if f.name in campos_preco),
+        None,
+    )
+    if not nome_campo_preco:
+        return {}
+
+    nome_campo_codigo = next(
+        (f.name for f in Produto._meta.fields if f.name in ("codigo", "sku", "referencia")),
+        None,
+    )
+    if not nome_campo_codigo:
+        return {}
+
+    precos: dict[str, Decimal] = {}
+    qs = Produto.objects.filter(**{f"{nome_campo_codigo}__in": codigos_limpos})
+    for prod in qs:
+        cod = str(getattr(prod, nome_campo_codigo, "") or "").strip().upper()
+        preco = _to_decimal_seguro(getattr(prod, nome_campo_preco, None))
+        if cod and preco is not None:
+            precos[cod] = preco
+
+    return precos
 
 
 def _periodo_anterior(periodo: str) -> str | None:
@@ -259,15 +320,50 @@ class AcertoFecharView(_BaseEstoqueAPIView):
             qtd = _to_int_seguro(i.get("qtd_contada", i.get("contado", 0)), padrao=0)
             itens_enviados[cod] = qtd
 
+        itens_acerto = list(acerto.itens.select_for_update())
+        precos_produtos = _buscar_precos_produtos([item.codigo for item in itens_acerto])
+
         total = Decimal("0.00")
-        for item in acerto.itens.all():
+        for item in itens_acerto:
+            campos_update = []
+
             if item.codigo in itens_enviados:
                 item.qtd_contada = itens_enviados[item.codigo]
-                item.save(update_fields=["qtd_contada"])
+                campos_update.append("qtd_contada")
+
+            preco_atualizado = precos_produtos.get((item.codigo or "").strip().upper())
+            if preco_atualizado is not None and item.preco_acerto != preco_atualizado:
+                item.preco_acerto = preco_atualizado
+                campos_update.append("preco_acerto")
+
+            # Atualiza valor_acerto se existir como campo persistido no model
+            campos_item = {f.name for f in ItemAcertoEstoque._meta.fields}
+            qtd_vendida = getattr(item, "qtd_vendida", None)
+            if qtd_vendida is None:
+                qtd_vendida = max(0, (item.qtd_pedida or 0) - (item.qtd_contada or 0))
+            preco_efetivo = (
+                preco_atualizado
+                if preco_atualizado is not None
+                else (_to_decimal_seguro(item.preco_acerto) or Decimal("0.00"))
+            )
+            valor_calculado = (Decimal(str(qtd_vendida)) * preco_efetivo).quantize(Decimal("0.01"))
+
+            if "valor_acerto" in campos_item and getattr(item, "valor_acerto", None) != valor_calculado:
+                item.valor_acerto = valor_calculado
+                campos_update.append("valor_acerto")
+
+            if campos_update:
+                item.save(update_fields=list(dict.fromkeys(campos_update)))
+
             try:
-                total += Decimal(str(item.valor_acerto))
+                valor_item = (
+                    Decimal(str(item.valor_acerto))
+                    if "valor_acerto" in campos_item
+                    else valor_calculado
+                )
+                total += valor_item
             except (InvalidOperation, TypeError):
-                pass
+                total += valor_calculado
 
         acerto.status = AcertoEstoque.STATUS_FECHADO
         acerto.total_acerto = total.quantize(Decimal("0.01"))

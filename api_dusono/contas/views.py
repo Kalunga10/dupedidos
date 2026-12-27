@@ -47,14 +47,29 @@ def _calcular_credito_usado(parceiro: Parceiro) -> Decimal:
     except Exception:
         return atual
 
-    soma = (
+    soma_pedidos = (
         Pedido.objects.filter(
             parceiro_cnpj=cnpj,
             status__in=STATUS_CONSOME_CREDITO,
         ).aggregate(total=Sum("total_congelado"))["total"]
         or Decimal("0.00")
     )
-    total = _to_decimal(soma)
+
+    abatido_acertos = Decimal("0.00")
+    try:
+        from estoques.models import AcertoEstoque
+
+        abatido_acertos = (
+            AcertoEstoque.objects.filter(
+                parceiro_cnpj=cnpj,
+                status=AcertoEstoque.STATUS_FECHADO,
+            ).aggregate(total=Sum("total_acerto"))["total"]
+            or Decimal("0.00")
+        )
+    except Exception:
+        abatido_acertos = Decimal("0.00")
+
+    total = max(Decimal("0.00"), _to_decimal(soma_pedidos) - _to_decimal(abatido_acertos))
 
     if atual != total and hasattr(parceiro, "credito_usado"):
         Parceiro.objects.filter(pk=parceiro.pk).update(credito_usado=total)

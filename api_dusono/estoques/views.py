@@ -9,7 +9,7 @@ from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from contas.models import ApiClientKey, Parceiro
+from contas.models import ApiClientKey
 from pedidos.authentication import ApiKeyAuthentication
 from produtos.models import Produto
 from .models import AcertoEstoque, ItemAcertoEstoque, proximo_periodo
@@ -63,81 +63,20 @@ def _buscar_precos_produtos(codigos: list[str]) -> dict[str, Decimal]:
     return precos
 
 
-def _buscar_parceiro_para_liberacao(request, cnpj_limpo: str) -> Parceiro | None:
-    """Localiza o Parceiro pelo contexto da requisição ou por CNPJ normalizado e aplica lock."""
-    parceiro_ctx = getattr(request, "parceiro", None)
-    if parceiro_ctx is not None and getattr(parceiro_ctx, "pk", None):
-        cnpj_ctx = _somente_digitos(getattr(parceiro_ctx, "cnpj", ""))
-        if not cnpj_ctx or cnpj_ctx == cnpj_limpo:
-            locked = Parceiro.objects.select_for_update().filter(pk=parceiro_ctx.pk).first()
-            if locked is not None:
-                return locked
-
-    if len(cnpj_limpo) != 14:
-        return None
-
-    candidatos = Parceiro.objects.filter(ativo=True).order_by("id")
-    alvo_id = None
-    for p in candidatos.iterator():
-        if _somente_digitos(p.cnpj) == cnpj_limpo:
-            alvo_id = p.pk
-            break
-
-    if alvo_id is None:
-        for p in Parceiro.objects.order_by("id").iterator():
-            if _somente_digitos(p.cnpj) == cnpj_limpo:
-                alvo_id = p.pk
-                break
-
-    if alvo_id is None:
-        return None
-
-    return Parceiro.objects.select_for_update().filter(pk=alvo_id).first()
-
-
-def _liberar_credito_parceiro(
-    request, cnpj: str, valor_abatimento: Decimal
-) -> dict[str, Decimal] | None:
-    """
-    Abate `valor_abatimento` de `credito_usado` do parceiro com lock transacional.
-    Retorna dicionário com valores atualizados ou None se não aplicável.
-    """
-    valor = (_to_decimal_seguro(valor_abatimento) or Decimal("0.00")).quantize(Decimal("0.01"))
-    if valor <= Decimal("0.00"):
-        return None
-
-    parceiro = _buscar_parceiro_para_liberacao(request, _somente_digitos(cnpj))
-    if parceiro is None or not hasattr(parceiro, "credito_usado"):
-        return None
-
-    usado_atual = _to_decimal_seguro(getattr(parceiro, "credito_usado", None)) or Decimal("0.00")
-    limite = _to_decimal_seguro(getattr(parceiro, "limite_credito", None)) or Decimal("0.00")
-
-    novo_usado = max(Decimal("0.00"), usado_atual - valor).quantize(Decimal("0.01"))
-    parceiro.credito_usado = novo_usado
-    update_fields = ["credito_usado"]
-    if hasattr(parceiro, "atualizado_em"):
-        parceiro.atualizado_em = timezone.now()
-        update_fields.append("atualizado_em")
-    parceiro.save(update_fields=update_fields)
-
-    disponivel = max(Decimal("0.00"), limite - novo_usado).quantize(Decimal("0.01"))
-    return {
-        "limite_credito": limite,
-        "credito_usado": novo_usado,
-        "credito_disponivel": disponivel,
-    }
-
-
 def _aplicar_precos_e_recalcular(
     acerto: AcertoEstoque,
     itens_enviados: dict[str, int] | None = None,
     recalcular_no_model: bool = True,
+    atualizar_precos_catalogo: bool = True,
 ) -> tuple[Decimal, int, list[ItemAcertoEstoque]]:
-    """Atualiza preços do catálogo nos itens do acerto, persiste totais e retorna (total, atualizados, itens)."""
+    """Atualiza contagens/preços nos itens do acerto, persiste totais e retorna (total, atualizados, itens)."""
     itens_enviados = itens_enviados or {}
     itens_acerto = list(acerto.itens.select_for_update())
-    precos_produtos = _buscar_precos_produtos([item.codigo for item in itens_acerto])
+    precos_produtos = (
+        _buscar_precos_produtos([item.codigo for item in itens_acerto])
+        if atualizar_precos_catalogo
+        else {}
+    )
     campos_item = {f.name for f in ItemAcertoEstoque._meta.fields}
 
     total = Decimal("0.00")
@@ -151,7 +90,7 @@ def _aplicar_precos_e_recalcular(
             item.qtd_contada = itens_enviados[cod]
             campos_update.append("qtd_contada")
 
-        preco_atualizado = precos_produtos.get(cod)
+        preco_atualizado = precos_produtos.get(cod) if atualizar_precos_catalogo else None
         if preco_atualizado is not None:
             if item.preco_acerto != preco_atualizado:
                 item.preco_acerto = preco_atualizado
@@ -426,7 +365,9 @@ class AcertoAtualizarPrecosView(_BaseEstoqueAPIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        total, atualizados, itens = _aplicar_precos_e_recalcular(acerto)
+        total, atualizados, itens = _aplicar_precos_e_recalcular(
+            acerto, atualizar_precos_catalogo=True
+        )
         itens_payload = [
             {
                 "codigo": item.codigo,
@@ -497,6 +438,7 @@ class AcertoFecharView(_BaseEstoqueAPIView):
             acerto,
             itens_enviados=itens_enviados,
             recalcular_no_model=False,
+            atualizar_precos_catalogo=False,
         )
 
         acerto.status = AcertoEstoque.STATUS_FECHADO
@@ -508,8 +450,6 @@ class AcertoFecharView(_BaseEstoqueAPIView):
             acerto.atualizado_em = timezone.now()
             update_fields.append("atualizado_em")
         acerto.save(update_fields=update_fields)
-
-        info_credito = _liberar_credito_parceiro(request, cnpj, acerto.total_acerto)
 
         acerto_prox = None
         prox_periodo = ""
@@ -532,9 +472,5 @@ class AcertoFecharView(_BaseEstoqueAPIView):
             "proximo_periodo": prox_periodo,
             "acerto_proximo_id": acerto_prox.id if acerto_prox else None,
         }
-        if info_credito is not None:
-            payload["limite_credito"] = float(info_credito["limite_credito"])
-            payload["credito_usado"] = float(info_credito["credito_usado"])
-            payload["credito_disponivel"] = float(info_credito["credito_disponivel"])
 
         return Response(payload, status=status.HTTP_200_OK)

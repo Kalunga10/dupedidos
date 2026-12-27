@@ -24,4 +24,7 @@ urlpatterns = [
     path("api/v1/parceiros/<int:parceiro_id>/api-keys/", admin_parceiro_api_keys_view),
     path("api/v1/perfil/trocar-senha", trocar_senha_view),
     path("api/v1/api-key/rotacionar", rotacionar_api_key_view),
+    path("api/v1/parceiros/<int:parceiro_id>/senha/", admin_parceiro_definir_senha_view),
+    path("api/v1/parceiros/<int:parceiro_id>/api-key/", admin_parceiro_api_keys_view),
+    path("api/v1/parceiros/<int:parceiro_id>/api-key/<str:acao>/", admin_parceiro_api_key_acao_view),
 ]

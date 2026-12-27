@@ -20,9 +20,13 @@ def proximo_periodo(periodo: str) -> str:
 class AcertoEstoque(models.Model):
     STATUS_ABERTO = "Aberto"
     STATUS_FECHADO = "Fechado"
+    STATUS_CONFIRMADO = "Acerto Confirmado"
+
     STATUS_CHOICES = [
         (STATUS_ABERTO, "Aberto"),
         (STATUS_FECHADO, "Fechado"),
+        (STATUS_CONFIRMADO, "Acerto Confirmado"),
+        
     ]
 
     parceiro_cnpj = models.CharField(max_length=14, db_index=True)

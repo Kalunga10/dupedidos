@@ -59,10 +59,13 @@ def _calcular_credito_usado(parceiro: Parceiro) -> Decimal:
     try:
         from estoques.models import AcertoEstoque
 
+        status_confirmado = getattr(
+            AcertoEstoque, "STATUS_CONFIRMADO", "Acerto Confirmado"
+        )
         abatido_acertos = (
             AcertoEstoque.objects.filter(
                 parceiro_cnpj=cnpj,
-                status=AcertoEstoque.STATUS_FECHADO,
+                status=status_confirmado,
             ).aggregate(total=Sum("total_acerto"))["total"]
             or Decimal("0.00")
         )

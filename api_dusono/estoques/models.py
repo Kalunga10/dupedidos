@@ -31,7 +31,7 @@ class AcertoEstoque(models.Model):
 
     parceiro_cnpj = models.CharField(max_length=14, db_index=True)
     periodo = models.CharField(max_length=7, db_index=True)  # MM/AAAA
-    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_ABERTO)
+    status = models.CharField(max_length=30, choices=STATUS_CHOICES, default=STATUS_ABERTO)
     total_acerto = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
     fechado_em = models.DateTimeField(null=True, blank=True)
     saldo_virado_em = models.DateTimeField(null=True, blank=True)

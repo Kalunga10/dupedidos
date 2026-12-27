@@ -8,6 +8,8 @@ def validar_api_key(raw_key: str | None):
         return False, "API Key não informada.", None
 
     key_hash = ApiClientKey.hash_key(key)
+    agora = timezone.now()
+
     client = (
         ApiClientKey.objects.select_related("parceiro")
         .filter(chave_hash=key_hash, ativo=True)
@@ -16,7 +18,7 @@ def validar_api_key(raw_key: str | None):
     if client is None:
         return False, "API Key inválida ou inativa.", None
 
-    if client.expira_em is not None and client.expira_em <= timezone.now():
+    if client.expira_em is not None and client.expira_em <= agora:
         return False, "API Key expirada.", None
 
     if client.parceiro_id is not None and (
@@ -30,5 +32,5 @@ def validar_api_key(raw_key: str | None):
     ):
         return False, "API Key de parceiro sem loja vinculada.", None
 
-    ApiClientKey.objects.filter(pk=client.pk).update(ultimo_uso=timezone.now())
+    ApiClientKey.objects.filter(pk=client.pk, ativo=True).update(ultimo_uso=agora)
     return True, "API Key válida.", client

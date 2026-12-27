@@ -237,11 +237,16 @@ def _gerar_chave_parceiro(parceiro: Parceiro, nome_cliente: str | None = None):
 
 @csrf_exempt
 @require_POST
+@csrf_exempt
+@require_POST
 def login_view(request):
     header_key = request.headers.get("X-API-KEY")
     ok, msg, client = validar_api_key(header_key)
     if not ok or client is None:
         return JsonResponse({"message": msg}, status=401)
+
+    if not getattr(client, "ativo", True):
+        return JsonResponse({"message": "API Key inativa ou revogada."}, status=401)
 
     body = _parse_json_body(request)
     if body is None:
@@ -307,6 +312,13 @@ def login_view(request):
             status=200,
         )
 
+    # Fluxo exclusivo de parceiro: exige chave de escopo parceiro vinculada ao próprio parceiro
+    if escopo_key != ApiClientKey.ESCOPO_PARCEIRO or client.parceiro_id is None:
+        return JsonResponse(
+            {"message": "Esta API Key não é válida para login de parceiro."},
+            status=403,
+        )
+
     parceiro = Parceiro.objects.filter(
         Q(login__iexact=usuario) | Q(email__iexact=usuario)
     ).first()
@@ -316,9 +328,20 @@ def login_view(request):
     if not parceiro.verificar_senha(senha):
         return JsonResponse({"message": "Credenciais inválidas."}, status=401)
 
-    if client.parceiro_id is not None and client.parceiro_id != parceiro.id:
+    if client.parceiro_id != parceiro.id:
         return JsonResponse(
             {"message": "Esta API Key não pertence ao parceiro informado."},
+            status=403,
+        )
+
+    tem_chave_ativa = ApiClientKey.objects.filter(
+        parceiro=parceiro,
+        ativo=True,
+        pk=client.pk,
+    ).exists()
+    if not tem_chave_ativa:
+        return JsonResponse(
+            {"message": "Parceiro sem API Key ativa para acesso às APIs."},
             status=403,
         )
 

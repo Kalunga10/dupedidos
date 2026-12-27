@@ -85,6 +85,24 @@ def _serializar_parceiro(parceiro: Parceiro) -> dict:
     usado = _calcular_credito_usado(parceiro)
     disponivel = max(Decimal("0.00"), limite - usado) if limite > 0 else Decimal("0.00")
 
+    pendente_pagamento = False
+    pendente_valor = Decimal("0.00")
+    cnpj = _somente_digitos(getattr(parceiro, "cnpj", ""))
+    if len(cnpj) == 14:
+        try:
+            from estoques.models import AcertoEstoque
+
+            status_fechado = getattr(AcertoEstoque, "STATUS_FECHADO", "Fechado")
+            agg = AcertoEstoque.objects.filter(
+                parceiro_cnpj=cnpj,
+                status=status_fechado,
+            ).aggregate(total=Sum("total_acerto"))
+            pendente_valor = _to_decimal(agg["total"] or Decimal("0.00"))
+            pendente_pagamento = pendente_valor > Decimal("0.00")
+        except Exception:
+            pendente_pagamento = False
+            pendente_valor = Decimal("0.00")
+
     return {
         "id": parceiro.id,
         "razao_social": parceiro.razao_social,
@@ -105,6 +123,8 @@ def _serializar_parceiro(parceiro: Parceiro) -> dict:
         "limite_credito": str(limite),
         "credito_usado": str(usado),
         "credito_disponivel": str(disponivel),
+        "acerto_pendente_pagamento": pendente_pagamento,
+        "acerto_pendente_valor": str(pendente_valor),
     }
 
 

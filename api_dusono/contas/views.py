@@ -6,6 +6,7 @@ from django.contrib.auth import authenticate
 from django.db import IntegrityError
 from django.db.models import Q, Sum
 from django.http import JsonResponse
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 from .auth_client import validar_api_key
@@ -34,6 +35,15 @@ def _to_decimal(valor, padrao: Decimal = Decimal("0.00")) -> Decimal:
         return Decimal(texto).quantize(Decimal("0.01"))
     except InvalidOperation:
         return padrao
+
+
+def _parse_json_body(request):
+    try:
+        raw = request.body.decode("utf-8") if request.body else "{}"
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except (ValueError, UnicodeDecodeError):
+        return None
 
 
 def _calcular_credito_usado(parceiro: Parceiro) -> Decimal:
@@ -128,6 +138,22 @@ def _serializar_parceiro(parceiro: Parceiro) -> dict:
     }
 
 
+def _serializar_api_key(chave: ApiClientKey) -> dict:
+    return {
+        "id": chave.id,
+        "nome_cliente": chave.nome_cliente,
+        "prefixo": chave.prefixo,
+        "escopo": chave.escopo,
+        "papel": chave.papel,
+        "parceiro_id": chave.parceiro_id,
+        "ativo": bool(chave.ativo),
+        "expira_em": chave.expira_em.isoformat() if chave.expira_em else None,
+        "ultimo_uso": chave.ultimo_uso.isoformat() if chave.ultimo_uso else None,
+        "criado_em": chave.criado_em.isoformat() if chave.criado_em else None,
+        "atualizado_em": chave.atualizado_em.isoformat() if chave.atualizado_em else None,
+    }
+
+
 def _campo_senha_parceiro(parceiro: Parceiro) -> str | None:
     for nome in ("senha_hash", "senha", "password_hash", "password"):
         if hasattr(parceiro, nome):
@@ -157,6 +183,19 @@ def _eh_chave_admin(request, client: ApiClientKey) -> bool:
     return False
 
 
+def _exigir_auth_admin(request):
+    header_key = request.headers.get("X-API-KEY")
+    ok, msg, client = validar_api_key(header_key)
+    if not ok or client is None:
+        return None, JsonResponse({"message": msg}, status=401)
+    if getattr(client, "parceiro_id", None) is not None or not _eh_chave_admin(request, client):
+        return None, JsonResponse(
+            {"message": "Acesso restrito a gerentes/administradores."},
+            status=403,
+        )
+    return client, None
+
+
 def _resolver_papel_fabrica_login(request, client: ApiClientKey, user) -> str:
     perfil = getattr(user, "perfil_fabrica", None)
     if perfil is not None and getattr(perfil, "ativo", False):
@@ -179,6 +218,23 @@ def _resolver_papel_fabrica_login(request, client: ApiClientKey, user) -> str:
     return UsuarioFabrica.PAPEL_CONFERENTE
 
 
+def _gerar_chave_parceiro(parceiro: Parceiro, nome_cliente: str | None = None):
+    raw_key = f"ds_live_{secrets.token_urlsafe(24)}"
+    label = (nome_cliente or "").strip() or (
+        f"Desktop - {parceiro.nome_fantasia or parceiro.razao_social}"
+    )
+    chave = ApiClientKey.objects.create(
+        nome_cliente=label[:120],
+        parceiro=parceiro,
+        escopo=ApiClientKey.ESCOPO_PARCEIRO,
+        papel=ApiClientKey.PAPEL_NONE,
+        prefixo=raw_key[:12],
+        chave_hash=ApiClientKey.hash_key(raw_key),
+        ativo=True,
+    )
+    return raw_key, chave
+
+
 @csrf_exempt
 @require_POST
 def login_view(request):
@@ -187,9 +243,8 @@ def login_view(request):
     if not ok or client is None:
         return JsonResponse({"message": msg}, status=401)
 
-    try:
-        body = json.loads(request.body.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    body = _parse_json_body(request)
+    if body is None:
         return JsonResponse({"message": "JSON inválido."}, status=400)
 
     usuario = (body.get("usuario") or "").strip().lower()
@@ -207,7 +262,6 @@ def login_view(request):
 
     escopo_key = getattr(client, "escopo", ApiClientKey.ESCOPO_PARCEIRO)
 
-    # Fluxo da fábrica (conferente / gerente): nunca altera o fluxo restrito do parceiro
     if escopo_key in (ApiClientKey.ESCOPO_FABRICA, ApiClientKey.ESCOPO_ADMIN) and client.parceiro_id is None:
         user = authenticate(request, username=usuario, password=senha)
         if user is None or not user.is_active:
@@ -253,7 +307,6 @@ def login_view(request):
             status=200,
         )
 
-    # Fluxo padrão de parceiro (inalterado)
     parceiro = Parceiro.objects.filter(
         Q(login__iexact=usuario) | Q(email__iexact=usuario)
     ).first()
@@ -289,14 +342,16 @@ def parceiro_detail_view(request):
     if not ok or client is None:
         return JsonResponse({"message": msg}, status=401)
 
-    parceiro_id = request.GET.get("parceiro_id")
+    parceiro_id_raw = (request.GET.get("parceiro_id") or "").strip()
     usuario = (request.GET.get("usuario") or "").strip().lower()
 
     parceiro = None
     if client.parceiro_id is not None:
         parceiro = Parceiro.objects.filter(pk=client.parceiro_id, ativo=True).first()
-    elif parceiro_id:
-        parceiro = Parceiro.objects.filter(pk=parceiro_id, ativo=True).first()
+    elif parceiro_id_raw:
+        if not parceiro_id_raw.isdigit():
+            return JsonResponse({"message": "parceiro_id inválido."}, status=400)
+        parceiro = Parceiro.objects.filter(pk=int(parceiro_id_raw), ativo=True).first()
     elif usuario:
         parceiro = Parceiro.objects.filter(
             Q(login__iexact=usuario) | Q(email__iexact=usuario),
@@ -352,14 +407,17 @@ def parceiros_collection_view(request):
             status=403,
         )
 
-    try:
-        body = json.loads(request.body.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    body = _parse_json_body(request)
+    if body is None:
         return JsonResponse({"message": "JSON inválido."}, status=400)
 
     nome = (body.get("nome_fantasia") or body.get("nome") or body.get("razao_social") or "").strip()
     if not nome:
         return JsonResponse({"message": "Informe nome_fantasia ou razao_social."}, status=400)
+
+    login = (body.get("login") or "").strip()
+    if not login:
+        return JsonResponse({"message": "Informe o login do parceiro."}, status=400)
 
     fields = {f.name for f in Parceiro._meta.fields}
     dados = {}
@@ -376,7 +434,7 @@ def parceiros_collection_view(request):
         "responsavel": (body.get("responsavel") or "").strip(),
         "telefone_responsavel": (body.get("telefone_responsavel") or "").strip(),
         "email": (body.get("email") or "").strip(),
-        "login": (body.get("login") or "").strip(),
+        "login": login,
         "limite_credito": _to_decimal(body.get("limite_credito", "0.00")),
         "ativo": bool(body.get("ativo", True)),
     }
@@ -385,7 +443,7 @@ def parceiros_collection_view(request):
             dados[k] = v
 
     parceiro = Parceiro(**dados)
-    senha_inicial = (body.get("senha") or "").strip()
+    senha_inicial = (body.get("senha") or body.get("nova_senha") or "").strip()
     if senha_inicial and hasattr(parceiro, "set_senha"):
         parceiro.set_senha(senha_inicial)
 
@@ -394,7 +452,13 @@ def parceiros_collection_view(request):
     except IntegrityError as exc:
         return JsonResponse({"message": f"Conflito ao criar parceiro: {exc}"}, status=409)
 
-    return JsonResponse(_serializar_parceiro(parceiro), status=201)
+    resp = _serializar_parceiro(parceiro)
+    if bool(body.get("gerar_api_key", False)):
+        raw_key, chave = _gerar_chave_parceiro(parceiro)
+        resp["api_key"] = raw_key
+        resp["api_key_info"] = _serializar_api_key(chave)
+
+    return JsonResponse(resp, status=201)
 
 
 @csrf_exempt
@@ -424,9 +488,8 @@ def parceiro_item_view(request, parceiro_id: int):
             status=403,
         )
 
-    try:
-        body = json.loads(request.body.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    body = _parse_json_body(request)
+    if body is None:
         return JsonResponse({"message": "JSON inválido."}, status=400)
 
     fields = {f.name for f in Parceiro._meta.fields}
@@ -462,9 +525,16 @@ def parceiro_item_view(request, parceiro_id: int):
         parceiro.ativo = bool(body.get("ativo"))
         update_fields.append("ativo")
 
+    nova_senha = (body.get("nova_senha") or "").strip()
+    if nova_senha and client.parceiro_id is None and _eh_chave_admin(request, client):
+        parceiro.set_senha(nova_senha)
+        campo_senha = _campo_senha_parceiro(parceiro)
+        if campo_senha:
+            update_fields.append(campo_senha)
+
     try:
         if update_fields:
-            parceiro.save(update_fields=update_fields)
+            parceiro.save(update_fields=list(dict.fromkeys(update_fields)))
         else:
             parceiro.save()
     except IntegrityError as exc:
@@ -475,15 +545,152 @@ def parceiro_item_view(request, parceiro_id: int):
 
 @csrf_exempt
 @require_POST
+def admin_parceiro_definir_senha_view(request, parceiro_id: int):
+    _, err = _exigir_auth_admin(request)
+    if err is not None:
+        return err
+
+    parceiro = Parceiro.objects.filter(pk=parceiro_id).first()
+    if parceiro is None:
+        return JsonResponse({"message": "Parceiro não encontrado."}, status=404)
+
+    body = _parse_json_body(request)
+    if body is None:
+        return JsonResponse({"message": "JSON inválido."}, status=400)
+
+    nova_senha = (body.get("nova_senha") or body.get("senha") or "").strip()
+    if len(nova_senha) < 6:
+        return JsonResponse(
+            {"message": "A nova senha deve ter pelo menos 6 caracteres."},
+            status=400,
+        )
+
+    parceiro.set_senha(nova_senha)
+    campo_senha = _campo_senha_parceiro(parceiro)
+    if campo_senha:
+        parceiro.save(update_fields=[campo_senha])
+    else:
+        parceiro.save()
+
+    return JsonResponse({"message": "Senha do parceiro redefinida com sucesso!"}, status=200)
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def admin_parceiro_api_keys_view(request, parceiro_id: int):
+    _, err = _exigir_auth_admin(request)
+    if err is not None:
+        return err
+
+    parceiro = Parceiro.objects.filter(pk=parceiro_id).first()
+    if parceiro is None:
+        return JsonResponse({"message": "Parceiro não encontrado."}, status=404)
+
+    if request.method == "GET":
+        chaves = ApiClientKey.objects.filter(parceiro=parceiro).order_by("-id")
+        resultados = [_serializar_api_key(c) for c in chaves]
+        return JsonResponse({"resultados": resultados, "total": len(resultados)}, status=200)
+
+    body = _parse_json_body(request)
+    if body is None:
+        return JsonResponse({"message": "JSON inválido."}, status=400)
+
+    raw_key, chave = _gerar_chave_parceiro(parceiro, body.get("nome_cliente"))
+    return JsonResponse(
+        {
+            "message": "API Key gerada com sucesso! Copie agora, não será exibida novamente.",
+            "api_key": raw_key,
+            "chave": _serializar_api_key(chave),
+        },
+        status=201,
+    )
+
+
+@csrf_exempt
+@require_POST
+def admin_parceiro_api_key_acao_view(request, parceiro_id: int, acao: str):
+    _, err = _exigir_auth_admin(request)
+    if err is not None:
+        return err
+
+    parceiro = Parceiro.objects.filter(pk=parceiro_id).first()
+    if parceiro is None:
+        return JsonResponse({"message": "Parceiro não encontrado."}, status=404)
+
+    body = _parse_json_body(request)
+    if body is None:
+        return JsonResponse({"message": "JSON inválido."}, status=400)
+
+    acao_norm = (acao or "").strip().lower()
+    if acao_norm == "gerar":
+        raw_key, chave = _gerar_chave_parceiro(parceiro, body.get("nome_cliente"))
+        return JsonResponse(
+            {
+                "message": "API Key gerada com sucesso! Copie agora, não será exibida novamente.",
+                "api_key": raw_key,
+                "chave": _serializar_api_key(chave),
+            },
+            status=201,
+        )
+
+    key_id = body.get("key_id") or request.GET.get("key_id")
+    qs = ApiClientKey.objects.filter(parceiro=parceiro)
+    if key_id:
+        chave = qs.filter(pk=key_id).first()
+    else:
+        chave = qs.filter(ativo=True).order_by("-id").first() or qs.order_by("-id").first()
+
+    if chave is None:
+        return JsonResponse({"message": "API Key não encontrada para o parceiro."}, status=404)
+
+    agora = timezone.now()
+    if acao_norm == "revogar":
+        chave.ativo = False
+        chave.atualizado_em = agora
+        chave.save(update_fields=["ativo", "atualizado_em"])
+        return JsonResponse(
+            {"message": "API Key revogada com sucesso!", "chave": _serializar_api_key(chave)},
+            status=200,
+        )
+
+    if acao_norm == "ativar":
+        chave.ativo = True
+        chave.atualizado_em = agora
+        chave.save(update_fields=["ativo", "atualizado_em"])
+        return JsonResponse(
+            {"message": "API Key ativada com sucesso!", "chave": _serializar_api_key(chave)},
+            status=200,
+        )
+
+    if acao_norm == "rotacionar":
+        raw_key = f"ds_live_{secrets.token_urlsafe(24)}"
+        chave.chave_hash = ApiClientKey.hash_key(raw_key)
+        chave.prefixo = raw_key[:12]
+        chave.ativo = True
+        chave.atualizado_em = agora
+        chave.save(update_fields=["chave_hash", "prefixo", "ativo", "atualizado_em"])
+        return JsonResponse(
+            {
+                "message": "API Key rotacionada com sucesso! Copie agora, não será exibida novamente.",
+                "api_key": raw_key,
+                "chave": _serializar_api_key(chave),
+            },
+            status=200,
+        )
+
+    return JsonResponse({"message": "Ação inválida."}, status=400)
+
+
+@csrf_exempt
+@require_POST
 def trocar_senha_view(request):
     header_key = request.headers.get("X-API-KEY")
     ok, msg, client = validar_api_key(header_key)
     if not ok or client is None:
         return JsonResponse({"message": msg}, status=401)
 
-    try:
-        body = json.loads(request.body.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    body = _parse_json_body(request)
+    if body is None:
         return JsonResponse({"message": "JSON inválido."}, status=400)
 
     usuario = (body.get("usuario") or "").strip().lower()
@@ -549,6 +756,7 @@ def rotacionar_api_key_view(request):
             update_fields.append(campo_prefixo)
 
     if "atualizado_em" in field_names:
+        client.atualizado_em = timezone.now()
         update_fields.append("atualizado_em")
 
     try:
